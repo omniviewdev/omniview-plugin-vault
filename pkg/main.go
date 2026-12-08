@@ -35,6 +35,7 @@ func main() {
 	deps := issuer.Deps{
 		Settings: config.FromProvider(plugin.SettingsProvider),
 		Client:   connector.Client,
+		Login:    connector.Login,
 		Now:      time.Now,
 		Log:      plugin.Log.Named("issuer"),
 	}

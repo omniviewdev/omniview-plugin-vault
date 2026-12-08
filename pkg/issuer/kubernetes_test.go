@@ -276,6 +276,11 @@ func TestTheFailuresOfDiscoveryReachTheHostAsTheClassOfTheirCause(t *testing.T) 
 			r.vault.Token("hvs.narrow", "sys/")
 			_ = os.WriteFile(r.tokenFile, []byte("hvs.narrow"), 0o600)
 		}, "access required"},
+		// A token made without the default policy is refused the lookup of itself as it is refused the roles: Vault knows it.
+		"a policy that does not allow, nor the lookup of the token": {func(r *rig) {
+			r.vault.TokenWithoutDefaultPolicy("hvs.nodefault", "sys/")
+			_ = os.WriteFile(r.tokenFile, []byte("hvs.nodefault"), 0o600)
+		}, "access required"},
 		"a sealed vault":       {func(r *rig) { r.vault.Fail("kubernetes/roles", 503, 0, "Vault is sealed") }, "unavailable"},
 		"a vault that is down": {func(r *rig) { r.set(func(s *config.Settings) { s.Address = "https://127.0.0.1:1" }) }, "unavailable"},
 		"a standby":            {func(r *rig) { r.vault.Fail("kubernetes/roles", 307, 0) }, "unavailable"},

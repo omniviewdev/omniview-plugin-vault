@@ -73,6 +73,18 @@ func (c *Connector) Client(s Settings) (*vault.Client, error) {
 	return client, nil
 }
 
+// Login is the client for a login that the host gave the plugin: the address, the token and the namespace are the credential's, which is
+// what a person stored and the host approved, and no setting changes the server that the token is sent to. What is the machine's and not
+// the login's, the certificate authorities and the timeout, is still the settings'. The client is not kept: the token is the host's for
+// one call, and a client that outlived it would hold it.
+func (c *Connector) Login(s Settings, address, token, namespace string) (*vault.Client, error) {
+	cfg := vault.Config{Address: address, CACert: s.CACert, Namespace: namespace, Timeout: s.RequestTimeout}
+	if cfg.CACert == "" {
+		cfg.CACert = strings.TrimSpace(c.Env("VAULT_CACERT"))
+	}
+	return vault.New(cfg, token)
+}
+
 // token is the token that the settings name: the content of the token file, or else the environment variable.
 func (c *Connector) token(s Settings) (string, error) {
 	if s.TokenFile != "" {

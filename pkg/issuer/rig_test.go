@@ -70,6 +70,7 @@ type rig struct {
 	h         *credentialtest.Harness
 	tokenFile string
 	issuers   []credential.Issuer
+	profile   issuer.Profile
 
 	mu       sync.Mutex
 	settings config.Settings
@@ -95,18 +96,42 @@ func newRig(t *testing.T, profile issuer.Profile) *rig {
 	if err := os.WriteFile(tokenFile, []byte(issuerToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{t: t, clock: clock, vault: server, log: &recorder{}, tokenFile: tokenFile}
+	r := &rig{t: t, clock: clock, vault: server, log: &recorder{}, tokenFile: tokenFile, profile: profile}
 	r.settings = config.Defaults()
 	r.settings.Address, r.settings.CACert, r.settings.TokenFile = server.URL(), server.CAFile(), tokenFile
 
 	connector := &config.Connector{Env: func(string) string { return "" }}
-	r.issuers = issuer.All(issuer.Deps{Settings: r.current, Client: connector.Client, Now: clock.Now, Log: r.log}, profile)
+	r.issuers = issuer.All(issuer.Deps{Settings: r.current, Client: connector.Client, Login: connector.Login, Now: clock.Now, Log: r.log}, profile)
 	options := []credentialtest.Option{credentialtest.WithClock(clock)}
 	if profile == issuer.Basic {
 		options = append(options, onlyWhatOmniviewOffers)
 	}
 	r.h = credentialtest.Mount(t, "vault", credential.PluginOpts{Types: issuer.Types(profile), Issuers: r.issuers, Slots: nil}, options...)
 	return r
+}
+
+// login is the Vault login that the host gives the issuers of the Standard profile as their input: the credential that a person stored,
+// which holds the address of the fake Vault and the token that it accepts.
+func (r *rig) login() map[string]credential.Lease {
+	return map[string]credential.Lease{issuer.InputName: loginLease(r.vault.URL(), issuerToken, "")}
+}
+
+// loginLease is a lease of a Vault login, as the host serves the credential that was stored.
+func loginLease(address, token, namespace string) credential.Lease {
+	material := credential.Material{"address": []byte(address), "token": []byte(token)}
+	if namespace != "" {
+		material["namespace"] = []byte(namespace)
+	}
+	return credential.Lease{Type: issuer.TokenType, Expiry: credential.Static(), Material: material}
+}
+
+// signedIn is the attempt with the login of the rig for the input of the Standard profile, unless the attempt names its own inputs (an
+// empty set of them is a host that gave none).
+func (r *rig) signedIn(attempt credentialtest.Attempt) credentialtest.Attempt {
+	if r.profile == issuer.Standard && attempt.Inputs == nil {
+		attempt.Inputs = r.login()
+	}
+	return attempt
 }
 
 func (r *rig) current() config.Settings {
@@ -145,7 +170,7 @@ func (r *rig) issueOffered(key string, attempt credentialtest.Attempt) (credenti
 	r.t.Helper()
 	var lease credential.Lease
 	attempt.Lease = &lease
-	result, err := r.h.Issue(r.t.Context(), issuer.KubernetesID, key, attempt)
+	result, err := r.h.Issue(r.t.Context(), issuer.KubernetesID, key, r.signedIn(attempt))
 	r.t.Cleanup(lease.Wipe)
 	return result, lease, err
 }

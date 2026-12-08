@@ -36,8 +36,8 @@ const (
 	// Standard declares typed parameters (the role, the namespace and the cluster role binding) and the AWS secrets engine. The
 	// leases end of themselves (TTL-bound revocation), and a candidate is a mount, because the role is a parameter. It needs a
 	// host that has negotiated the parameters and the AWS credential type. It also declares the credential type of a Vault login
-	// (TokenType), which nothing reads yet: the issuers sign in with the development token of the settings, and take the login as
-	// an input in a release that follows.
+	// (TokenType), which a person stores, and the issuers take it as their input (InputName): they sign in to Vault with that token, at
+	// the address that it holds, and never with the token of the settings. It needs a host that gives an issuer its inputs.
 	Standard Profile = "standard"
 )
 
@@ -71,8 +71,12 @@ type Logger interface {
 type Deps struct {
 	// Settings is what the plugin's settings say now.
 	Settings func() config.Settings
-	// Client is the client of the Vault server that the settings name.
+	// Client is the client of the Vault server that the settings name, signed in with the development token of the settings. The Basic
+	// and Extended profiles use it; the Standard profile does not.
 	Client func(config.Settings) (*vault.Client, error)
+	// Login is the client for a login that the host gave the plugin as an input: the address, the token and the namespace of the
+	// credential. The Standard profile uses it.
+	Login func(settings config.Settings, address, token, namespace string) (*vault.Client, error)
 	// Now is the time. The SDK's test harness moves it.
 	Now func() time.Time
 	// Log says what happened.

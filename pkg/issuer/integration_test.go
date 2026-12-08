@@ -97,6 +97,17 @@ func (r *real) change(change func(*config.Settings)) {
 	change(&r.settings)
 }
 
+// login is the Vault login that the host gives the issuers of the Standard profile as their input: the address of the development server
+// and the token that the plugin signs in with.
+func (r *real) login() map[string]credential.Lease {
+	r.t.Helper()
+	token, err := os.ReadFile(r.env.tokenFile)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return map[string]credential.Lease{issuer.InputName: loginLease(r.env.address, strings.TrimSpace(string(token)), "")}
+}
+
 func newReal(t *testing.T, profile issuer.Profile) *real {
 	t.Helper()
 	env := realEnvironment(t)
@@ -108,7 +119,7 @@ func newReal(t *testing.T, profile issuer.Profile) *real {
 	r.settings.KubernetesAudience = map[string]credential.Claim{env.mount: origin(t, env.host)}
 	connector := &config.Connector{Env: func(string) string { return "" }}
 	// The test host's clock stands still, as the SDK's does, but it starts at the real time, because the cluster's clock is the real one.
-	r.issuers = issuer.All(issuer.Deps{Settings: r.current, Client: connector.Client, Now: func() time.Time { return r.h.Now() }, Log: r.log}, profile)
+	r.issuers = issuer.All(issuer.Deps{Settings: r.current, Client: connector.Client, Login: connector.Login, Now: func() time.Time { return r.h.Now() }, Log: r.log}, profile)
 	options := []credentialtest.Option{credentialtest.WithStartTime(time.Now())}
 	if profile == issuer.Basic {
 		options = append(options, onlyWhatOmniviewOffers)

@@ -23,9 +23,8 @@ const (
 )
 
 // Types are the credential types that the plugin declares under the profile: the Standard profile has the Vault login, which a
-// person can store now and which the issuers take as their input in a release that follows; the others have none. Nothing reads
-// it yet: the issuers sign in with the development token of the settings, as the Basic and the Extended profiles do (see
-// config.Connector.Client).
+// person stores and which the issuers take as their input (InputName); the others have none, and the issuers of the Basic and the
+// Extended profiles sign in with the development token of the settings (see config.Connector.Client).
 func Types(profile Profile) []credential.Type {
 	if profile != Standard {
 		return nil

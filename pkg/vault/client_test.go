@@ -154,8 +154,13 @@ func TestARefusalKeepsTheStatusAndTheTextOfVault(t *testing.T) {
 func TestTokenValidTellsAnUnknownTokenFromOneThatAPolicyRefuses(t *testing.T) {
 	s := newServer(t)
 	s.Token("hvs.narrow", "kubernetes/roles")
+	// Tokens made without Vault's default policy: Vault knows them, and refuses the lookup of themselves unless their policy allows it.
+	s.TokenWithoutDefaultPolicy("hvs.nodefault", "kubernetes/")
+	s.TokenWithoutDefaultPolicy("hvs.nodefault-lookup", "kubernetes/", "auth/token/lookup-self")
 
-	for token, want := range map[string]bool{goodToken: true, "hvs.narrow": true, "hvs.expired": false} {
+	for token, want := range map[string]bool{
+		goodToken: true, "hvs.narrow": true, "hvs.nodefault": true, "hvs.nodefault-lookup": true, "hvs.expired": false,
+	} {
 		valid, err := clientOf(t, s, token).TokenValid(t.Context())
 		if err != nil || valid != want {
 			t.Errorf("TokenValid(%s) = %v, %v; want %v", token, valid, err, want)
@@ -164,6 +169,53 @@ func TestTokenValidTellsAnUnknownTokenFromOneThatAPolicyRefuses(t *testing.T) {
 	s.Fail("auth/token/lookup-self", http.StatusServiceUnavailable, 0, "Vault is sealed")
 	if _, err := clientOf(t, s, goodToken).TokenValid(t.Context()); err == nil {
 		t.Error("a Vault that cannot answer does not say that the token is invalid")
+	}
+}
+
+// Vault tells a token that it does not know from a policy that refuses a request only in the text of its 403. The first row below is what
+// Vault 1.21.1 answered for a token that was never made, for one that had expired and for one that was revoked; "a policy that refuses" is
+// what it answered for the lookup of itself by a token made without the default policy and for any other request that a policy does not
+// allow; and "a request with no token" is what it answered to one that sent none.
+func TestAnUnknownTokenIsTheRefusalThatCallsTheTokenInvalidAndNoOtherAnswer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer vault.Error
+		want   bool
+	}{
+		"a token that Vault does not know": {vault.Error{Status: http.StatusForbidden, Messages: []string{"2 errors occurred:\n\t* permission denied\n\t* invalid token"}}, true},
+		"two answers, one of them that":    {vault.Error{Status: http.StatusForbidden, Messages: []string{"permission denied", "invalid token"}}, true},
+		"a policy that refuses":            {vault.Error{Status: http.StatusForbidden, Messages: []string{"1 error occurred:\n\t* permission denied"}}, false},
+		"a request with no token":          {vault.Error{Status: http.StatusForbidden, Messages: []string{"permission denied"}}, false},
+		"a refusal that says nothing":      {vault.Error{Status: http.StatusForbidden}, false},
+		"the words of another status":      {vault.Error{Status: http.StatusNotFound, Messages: []string{"invalid token"}}, false},
+	} {
+		if got := tc.answer.UnknownToken(); got != tc.want {
+			t.Errorf("%s: UnknownToken() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// A token made without the default policy may look itself up, and so be capped by its own life, only when its policy says so: otherwise
+// the lookup is refused as a policy refuses, which is not Vault saying that the token is not known.
+func TestATokenMadeWithoutTheDefaultPolicyMayLookItselfUpOnlyWhenItsPolicySaysSo(t *testing.T) {
+	s := newServer(t)
+	s.TokenWithoutDefaultPolicy("hvs.nodefault", "kubernetes/")
+	s.TokenWithoutDefaultPolicy("hvs.nodefault-lookup", "kubernetes/", "auth/token/lookup-self")
+	s.TokenLife("hvs.nodefault-lookup", 45*time.Minute)
+
+	_, err := clientOf(t, s, "hvs.nodefault").TokenLife(t.Context())
+	var refused *vault.Error
+	if !errors.As(err, &refused) || refused.Status != http.StatusForbidden || refused.UnknownToken() {
+		t.Fatalf("a token that may not look itself up is refused as a policy refuses: %v", err)
+	}
+	if _, err = clientOf(t, s, "hvs.nodefault").Read(t.Context(), "kubernetes/roles/view"); err != nil {
+		t.Errorf("the token may do what its policy says: %v", err)
+	}
+	if life, lifeErr := clientOf(t, s, "hvs.nodefault-lookup").TokenLife(t.Context()); lifeErr != nil || life != 45*time.Minute {
+		t.Errorf("a token whose policy allows the lookup: %v, %v", life, lifeErr)
+	}
+	_, err = clientOf(t, s, "hvs.expired").TokenLife(t.Context())
+	if !errors.As(err, &refused) || refused.Status != http.StatusForbidden || !refused.UnknownToken() {
+		t.Fatalf("a token that Vault does not know is refused as one: %v", err)
 	}
 }
 

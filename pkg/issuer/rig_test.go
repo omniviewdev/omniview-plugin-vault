@@ -105,7 +105,7 @@ func newRig(t *testing.T, profile issuer.Profile) *rig {
 	if profile == issuer.Basic {
 		options = append(options, onlyWhatOmniviewOffers)
 	}
-	r.h = credentialtest.Mount(t, "vault", credential.PluginOpts{Types: nil, Issuers: r.issuers, Slots: nil}, options...)
+	r.h = credentialtest.Mount(t, "vault", credential.PluginOpts{Types: issuer.Types(profile), Issuers: r.issuers, Slots: nil}, options...)
 	return r
 }
 

@@ -26,7 +26,12 @@ const (
 // leases last half an hour), two that assume a role, and one that federates a user.
 func newAWSRig(t *testing.T) *rig {
 	t.Helper()
-	r := newRig(t, issuer.Extended)
+	return newAWSRigFor(t, issuer.Extended)
+}
+
+func newAWSRigFor(t *testing.T, profile issuer.Profile) *rig {
+	t.Helper()
+	r := newRig(t, profile)
 	r.vault.MountAWS(awsMount, 30*time.Minute)
 	r.vault.SetAWSRole(awsMount, "iam", vaulttest.AWSRole{CredentialType: "iam_user"})
 	r.vault.SetAWSRole(awsMount, "deploy", vaulttest.AWSRole{CredentialType: "assumed_role", RoleARNs: []string{awsDeployer}, DefaultSTSTTL: time.Hour, MaxSTSTTL: 2 * time.Hour})

@@ -38,7 +38,7 @@ func main() {
 		Now:      time.Now,
 		Log:      plugin.Log.Named("issuer"),
 	}
-	if err = credential.RegisterPlugin(plugin, credential.PluginOpts{Types: nil, Issuers: issuer.All(deps, profile), Slots: nil}); err != nil {
+	if err = credential.RegisterPlugin(plugin, credential.PluginOpts{Types: issuer.Types(profile), Issuers: issuer.All(deps, profile), Slots: nil}); err != nil {
 		panic(err)
 	}
 	plugin.Log.Infow(context.Background(), "the Vault plugin starts", "issuerProfile", string(profile))

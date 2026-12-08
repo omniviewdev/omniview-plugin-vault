@@ -113,7 +113,7 @@ func newReal(t *testing.T, profile issuer.Profile) *real {
 	if profile == issuer.Basic {
 		options = append(options, onlyWhatOmniviewOffers)
 	}
-	r.h = credentialtest.Mount(t, "vault", credential.PluginOpts{Types: nil, Issuers: r.issuers, Slots: nil}, options...)
+	r.h = credentialtest.Mount(t, "vault", credential.PluginOpts{Types: issuer.Types(profile), Issuers: r.issuers, Slots: nil}, options...)
 
 	// An administrator's client (the root token) sets things up and cleans up. The plugin never has it.
 	apiConfig := vaultapi.DefaultConfig()

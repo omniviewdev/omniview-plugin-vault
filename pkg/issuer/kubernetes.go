@@ -24,16 +24,21 @@ import (
 // KubernetesID is the ID of the issuer of Kubernetes service account tokens.
 const KubernetesID = "kubernetes"
 
-// The parameters of the Kubernetes issuer under the Extended profile, which are the values that Vault's Kubernetes secrets
-// engine takes of a request for credentials.
+// The parameters of the Kubernetes issuer under the Standard and Extended profiles, which are the values that Vault's Kubernetes
+// secrets engine takes of a request for credentials (and, under Standard, the role to ask them of).
 const (
+	// ParamRole is the role of the secrets engine to ask for credentials of. Only the Standard profile has it: a candidate is
+	// there a mount, and the role is a value that the person gives, as it is in Vault's own commands. The Basic and Extended
+	// profiles offer the roles that Vault lists instead.
+	ParamRole = "role"
 	// ParamNamespace is the namespace of the cluster to make the service account in.
 	ParamNamespace = "namespace"
 	// ParamClusterRoleBinding is "true" to bind the service account in the whole cluster and "false" to bind it in the
 	// namespace. Vault allows it only for a role that binds a ClusterRole.
 	ParamClusterRoleBinding = "cluster_role_binding"
 	// ParamTTL is how long the token should last, as a duration (30m, 2h) or a number of seconds. It is kept within the
-	// longest lease that the host allows.
+	// longest lease that the host allows. The Standard profile has none: the cap of the host is the limit, and the role's own
+	// default the wish.
 	ParamTTL = "ttl"
 )
 
@@ -61,7 +66,14 @@ func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 		ID: KubernetesID, Produces: credential.TypeBearer, Revocation: credential.TTLBound,
 		Discover: k.discover, Issue: k.issue, Renew: k.renew,
 	}
-	if profile == Extended {
+	switch profile {
+	case Standard:
+		issuer.Parameters = []credential.Field{
+			{Name: ParamRole, Required: true, Format: "vault-role"},
+			{Name: ParamNamespace, Format: "kubernetes-namespace"},
+			{Name: ParamClusterRoleBinding, Format: "boolean"},
+		}
+	case Extended:
 		issuer.Parameters = []credential.Field{
 			{Name: ParamNamespace, Format: "kubernetes-namespace"},
 			{Name: ParamClusterRoleBinding, Format: "boolean"},
@@ -69,14 +81,19 @@ func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 		}
 		issuer.Revocation = credential.Explicit
 		issuer.Revoke = k.revoke
+	case Basic:
 	}
 	return issuer
 }
 
-// discover lists the roles of the configured mounts as candidates. A mount that cannot be read is left out and logged, unless
-// no mount can be: then the failure of the first is the answer.
+// discover lists the roles of the configured mounts as candidates; under the Standard profile it lists the mounts and does not ask
+// Vault (see mounts). A mount that cannot be read is left out and logged, unless no mount can be: then the failure of the first is
+// the answer.
 func (k *kubernetes) discover(ctx context.Context) ([]credential.Candidate, error) {
 	s := k.Settings()
+	if k.profile == Standard {
+		return k.mounts(ctx, s), nil
+	}
 	client, err := k.Client(s)
 	if err != nil {
 		return nil, discovery(failure(ctx, nil, err))
@@ -107,6 +124,43 @@ func (k *kubernetes) discover(ctx context.Context) ([]credential.Candidate, erro
 		candidates = candidates[:maxCandidates]
 	}
 	return candidates, nil
+}
+
+// mounts offers the mounts of the settings as candidates, which is all that the Standard profile has to offer: the role is a
+// parameter of the request, so nothing is listed and Vault is not asked (no token is needed to see them). A mount that is not
+// the path of one is left out, and logged.
+func (k *kubernetes) mounts(ctx context.Context, s config.Settings) []credential.Candidate {
+	var out []credential.Candidate
+	for _, mount := range s.Mounts {
+		if !vault.ValidMount(mount) {
+			k.Log.Warnw(ctx, "a mount in the settings is not a path of a mount", "mount", mount)
+			continue
+		}
+		var claims []credential.Claim
+		if audience, said := s.KubernetesAudience[mount]; said && audience.Value != "" {
+			claims = []credential.Claim{audience}
+		}
+		out = append(out, credential.Candidate{Key: mount, Metadata: credential.Metadata{
+			Type: credential.TypeBearer, IdentityLabel: text(fmt.Sprintf("Service account token (Kubernetes secrets engine %s/)", mount), credentialLabelBytes),
+			Provenance: text(fmt.Sprintf("HashiCorp Vault, Kubernetes secrets engine %s/", mount), credentialLabelBytes), PrivilegeTier: nil, TargetClaims: claims,
+		}})
+	}
+	slices.SortFunc(out, func(a, b credential.Candidate) int { return strings.Compare(a.Key, b.Key) })
+	return slices.CompactFunc(out, func(a, b credential.Candidate) bool { return a.Key == b.Key })
+}
+
+// requested is the role that a request is for: under the Standard profile the candidate is the mount and the role is the
+// parameter of that name, and under the others the candidate is the path of the role. A request for what this issuer did not
+// offer is not found.
+func (k *kubernetes) requested(in credential.IssueRequest) (key, error) {
+	if k.profile == Standard {
+		return standardKey(in.CandidateKey, in.Parameters)
+	}
+	offered, ok := parseKey(in.CandidateKey)
+	if !ok {
+		return key{}, status.Error(codes.NotFound, "")
+	}
+	return offered, nil
 }
 
 // discovery turns the class that means "the issuer does not declare this" into the one that means "it failed", because a mount
@@ -263,9 +317,9 @@ func duration(value string) (time.Duration, error) {
 
 func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (credential.IssueResult, error) {
 	started := k.Now()
-	offered, ok := parseKey(in.CandidateKey)
-	if !ok {
-		return nil, status.Error(codes.NotFound, "") // Not a candidate that this issuer offers.
+	offered, err := k.requested(in)
+	if err != nil {
+		return nil, err // Not a candidate that this issuer offers, or a role that is not one.
 	}
 	opts, err := optionsOf(offered, in.Parameters)
 	if err != nil {

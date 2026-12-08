@@ -1,0 +1,59 @@
+name: CI
+
+# Build, vet and unit tests. The integration tests need a Vault server and a kind cluster (hack/env.sh) and are not run here.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: "off"
+  GOFLAGS: ""
+  GOTOOLCHAIN: local
+
+jobs:
+  go:
+    name: Build, vet and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Go by go.mod (GOTOOLCHAIN=local: the toolchain that setup-go installs is the one that is used).
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags integration ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Shell scripts parse
+        run: |
+          for script in hack/*.sh; do bash -n "$script"; done
+
+      # The plugin ships for these platforms (hack/package.sh).
+      - name: Build for every platform
+        run: |
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            GOOS="${platform%/*}" GOARCH="${platform#*/}" CGO_ENABLED=0 go build -trimpath -o /dev/null ./pkg
+          done

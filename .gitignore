@@ -1,0 +1,15 @@
+.DS_Store
+go.work
+go.work.sum
+
+/bin
+/build
+/dist
+
+# The state of the local development environment (hack/env.sh): tokens, certificates, a kubeconfig, logs.
+/.local
+
+*.test
+*.out
+*.log
+*.pid

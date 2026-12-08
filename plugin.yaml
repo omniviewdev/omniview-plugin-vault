@@ -1,0 +1,26 @@
+id: vault
+version: 0.1.0
+name: HashiCorp Vault
+icon: SiVault
+description: Issues short-lived credentials from HashiCorp Vault's secrets engines, starting with Kubernetes service account tokens, to the connections of other plugins.
+repository: https://github.com/omniviewdev/omniview-plugin-vault
+website: developer.hashicorp.com/vault
+category: security
+license: Apache-2.0
+author:
+  name: Omniview
+  email: info@omniview.dev
+  url: https://omniview.dev
+maintainers:
+  - name: Omniview Maintainers
+    email: info@omniview.dev
+tags:
+  - vault
+  - hashicorp
+  - secrets
+  - credentials
+  - kubernetes
+capabilities:
+  - credential
+schema_version: 1
+sdk_protocol_version: 1

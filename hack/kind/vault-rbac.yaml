@@ -1,0 +1,56 @@
+# What Vault's Kubernetes secrets engine needs from the cluster it manages: a service account whose
+# token Vault uses to create service accounts, their tokens and their bindings.
+#
+# Vault can only grant what it may bind, so the account holds the verbs `bind` and `escalate` on roles;
+# a real deployment would narrow `resourceNames` to the roles that Vault is meant to hand out.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: omniview-vault
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault-secrets
+  namespace: omniview-vault
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vault-secrets-kubernetes-engine
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts", "serviceaccounts/token"]
+    verbs: ["create", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings", "clusterrolebindings"]
+    verbs: ["create", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "clusterroles"]
+    verbs: ["bind", "escalate", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vault-secrets-kubernetes-engine
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vault-secrets-kubernetes-engine
+subjects:
+  - kind: ServiceAccount
+    name: vault-secrets
+    namespace: omniview-vault
+---
+# A token for the account that does not expire: Vault is configured with it once, and runs outside the cluster.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vault-secrets-token
+  namespace: omniview-vault
+  annotations:
+    kubernetes.io/service-account.name: vault-secrets
+type: kubernetes.io/service-account-token

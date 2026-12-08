@@ -1,5 +1,148 @@
 # Omniview Vault plugin
 
-A HashiCorp Vault plugin for Omniview. It issues short-lived credentials from Vault's secrets engines to the connections of other plugins.
+A HashiCorp Vault plugin for Omniview. It lets the connections of other plugins authenticate with short-lived credentials that Vault makes for them, so that nobody has to keep a long-lived token or key on disk.
 
-The first implementation is in the open pull requests.
+It is an **issuer**: Vault's secrets engines make the credentials, the plugin hands them to Omniview, and Omniview serves them to the plugins whose connections are bound to one. Today it issues **Kubernetes service account tokens** (`core.bearer/v1`) from Vault's [Kubernetes secrets engine](https://developer.hashicorp.com/vault/docs/secrets/kubernetes), which the Kubernetes plugin takes for its connections, and, with the `extended` profile, **AWS credentials** (`core.aws-credentials/v1`) from Vault's [AWS secrets engine](https://developer.hashicorp.com/vault/docs/secrets/aws) (see [AWS credentials](#aws-credentials)).
+
+> **Status: development.** The plugin signs in to Vault with a token that you give it in its settings (a file or an environment variable). That is a stand-in: when Omniview can give a plugin a credential for another plugin, Vault's login becomes one, and those settings go away. See [What is not there yet](#what-is-not-there-yet).
+
+## How it works
+
+```
+Vault ──(Kubernetes secrets engine)──▶ this plugin ──▶ Omniview ──▶ Kubernetes plugin ──▶ your cluster
+ roles                               issuer: lists roles,          lease cache:        connection bound to
+                                     issues, revokes               renews, re-issues   the credential
+```
+
+1. The plugin lists the **roles** of the engine as candidates (`LIST <mount>/roles`).
+2. You pick one, and Omniview keeps a *recipe* for it: the role, and the longest lease that it may have.
+3. When a connection bound to the recipe starts, Omniview asks the plugin for a lease. The plugin asks Vault for credentials (`<mount>/creds/<role>`), and gives back the token with its expiry (from Vault's lease), whether it can be renewed, and the cluster that it is good for.
+4. Omniview serves the token to the connection and asks for a new one before it expires. Vault deletes the service account when the lease ends, or when it is revoked.
+
+## What you need
+
+- Vault with the Kubernetes secrets engine mounted and attached to a cluster, and at least one role. (Tested with Vault 1.21.)
+- A Vault token for the plugin whose policy is the one below.
+- A development instance of Omniview whose host serves issued credentials (see the [development CLI documentation](https://github.com/omniviewdev/omniview/blob/main/docs/development-cli.md), "Trying issued credentials"), and the Kubernetes plugin with its credential switch on (`OMNIVIEW_KUBERNETES_CREDENTIALS=1`, started with the host).
+
+### A policy for the plugin's token
+
+The plugin reads the roles and the engine's configuration, asks for credentials, and renews and revokes its own leases. It needs nothing else:
+
+```hcl
+path "kubernetes/roles"       { capabilities = ["list"] }
+path "kubernetes/roles/*"     { capabilities = ["read"] }
+path "kubernetes/config"      { capabilities = ["read"] }
+path "kubernetes/creds/*"     { capabilities = ["create", "update"] }
+path "sys/leases/lookup"      { capabilities = ["update"] }
+path "sys/leases/renew"       { capabilities = ["update"] }
+path "sys/leases/revoke"      { capabilities = ["update"] }
+```
+
+Change `kubernetes` to the mount of your engine. (The same policy is in [`hack/kind/vault-policy.hcl`](hack/kind/vault-policy.hcl).)
+
+For AWS roles, the same policy needs the AWS engine's paths: `list` on `aws/roles`, `read` on `aws/roles/*`, and `create` and `update` on `aws/creds/*` and `aws/sts/*`.
+
+Vault revokes the leases that a token made when the token is revoked or expires, so give the plugin's token a lifetime that you are willing to have the credentials live no longer than (or a periodic token that something renews).
+
+## Settings
+
+The plugin's settings are in Omniview, under the plugin. The token settings are development settings.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `address` | `VAULT_ADDR` of Omniview's environment, then `https://127.0.0.1:8200` | The Vault server. Only a loopback address may use plain `http`: the token is never sent in the clear to another. |
+| `ca_file` | `VAULT_CACERT`, then the system's authorities | A PEM file with the authorities that sign Vault's certificate (a regular file of at most 1 MiB). The certificate is always verified: nothing switches that off, including `VAULT_SKIP_VERIFY`. |
+| `token_file` | none | A file that holds the Vault token: a regular file of at most 4 KiB (a link to one is followed; a pipe, a device or a directory is refused, and so is a file that is larger). The plugin says in its log, once, when other users of the machine can read it. (Development only.) |
+| `token_env` | `VAULT_TOKEN` | The environment variable of Omniview that holds the token, read when there is no token file. (Development only.) |
+| `vault_namespace` | none | A Vault namespace (Vault Enterprise, HCP Vault). |
+| `mounts` | `kubernetes` | The mounts of Kubernetes secrets engines whose roles are offered. |
+| `kubernetes_audience` | none | For a Kubernetes mount, the address at which your kubeconfig reaches its cluster, written `mount=origin`, such as `kubernetes=https://api.prod.example.com:6443`. See [Which cluster a token is for](#which-cluster-a-token-is-for-the-audience). |
+| `aws_mounts` | none | The mounts of AWS secrets engines whose roles are offered (the `extended` profile only; see [AWS credentials](#aws-credentials)). |
+| `kubernetes_namespace` | `default` | The namespace to make service accounts in when a role allows several and the request does not name one. |
+| `request_timeout` | 15 | Seconds to wait for each answer of Vault, from 1 to 120. |
+
+The token is read each time Vault is asked something, so a token file that is rewritten (by a Vault agent, for one) is used at once. The plugin never stores, shows or logs the token, and its log says what happened to a lease (its ID, the role and the expiry) and nothing of what the lease holds. What it hands Omniview to keep with a lease, sealed with it, so that the lease can be renewed or revoked later, is Omniview's to keep: the lease's ID, and, for a lease that can be renewed, the credential itself (today, only the access keys of an AWS IAM user).
+
+## What the plugin offers
+
+A candidate is a role of an engine, and its key is the path that Vault serves its credentials at:
+
+```
+kubernetes/creds/view
+kubernetes/creds/view?cluster_role_binding=true
+```
+
+The second is the same role bound in **the whole cluster** instead of one namespace, which Vault allows for a role that binds a `ClusterRole`. The plugin offers it as a candidate of its own, because Omniview recipes name a candidate and a cap and nothing else.
+
+How a request for a token is made:
+
+- **Namespace.** The one that the role allows when it allows exactly one; otherwise the `kubernetes_namespace` setting.
+- **Lifetime.** The role's default TTL, within the longest lease that the recipe allows (the plugin asks for a little less than the cap, in whole seconds, because Omniview refuses a lease that outlasts its cap). Kubernetes does not make a token that lives less than **10 minutes**, so a cap below that is refused before Vault is asked, with an error that Omniview marks as final. Omniview's default cap is an hour.
+- **Expiry and renewal.** The expiry is the lease's, and the lease says whether it can be renewed. The Kubernetes engine's leases cannot be renewed, so Omniview asks for a new token before the old one ends. (A renewable lease is renewed in place: the plugin supports it for engines whose leases are.)
+- **Audience.** The plugin says which cluster the token is good for, as an origin, so that Omniview can refuse to serve it to a connection that points at another: the address that you give for the mount (`kubernetes_audience`) or, failing that, the one that the engine reaches the cluster at, when other clients would reach it there too, and otherwise nothing. [Which cluster a token is for](#which-cluster-a-token-is-for-the-audience) has the rules.
+- **Revocation** (the extended profile, below). For a role that makes a service account, the plugin revokes the lease through `sys/leases/revoke` and waits for Vault to finish: the service account is gone and the cluster rejects the token when the call returns, and the plugin says that it was revoked. For a role that uses an *existing* service account (`service_account_name`), Vault has nothing to delete, and the token lives until it expires whatever is done to its lease: the plugin does not ask Vault, and says that it cannot tell, and not that it revoked the token. It says the same when the role could not be read, since nothing is then known of what a revocation would do.
+
+When Vault refuses, the plugin tells Omniview which kind of failure it is, and never what Vault said:
+
+| What happened | Omniview is told | Omniview does |
+| --- | --- | --- |
+| No token, or Vault does not accept it | a sign-in is required | stops asking until you fix it and reset the recipe |
+| The token's policy does not allow the request | access is required | asks again after a wait |
+| The role, the mount or the lease is gone | not found | asks again after a wait |
+| Vault refuses the request as invalid (a namespace the role does not allow, a cap that is too short) | invalid parameters | stops asking |
+| Vault is down, sealed, slow or not trusted; the cluster cannot be reached by Vault | unavailable | asks again after a wait |
+| The settings cannot be used | failed precondition | asks again after a wait: it works when the settings are fixed |
+
+## Which cluster a token is for (the audience)
+
+The plugin tells Omniview which cluster each token is good for, as an origin (scheme, host and port such as `https://api.prod.example.com:6443`). Omniview then refuses to serve the token to a connection whose server is not that origin. The plugin takes the origin from, in order:
+
+1. **The `kubernetes_audience` setting** for the mount, `mount=origin`: what you say your kubeconfig reaches the cluster at. Write the scheme, host and port and no path (a slash at the end is allowed). One address for each mount.
+2. **The address that the engine itself reaches the cluster at** (`kubernetes_host` of its configuration), when it is one that other clients would use to reach the cluster too: an `http` or `https` address with no path, query or user information, whose host is a routable IP address or a name that has a dot and does not end in `.svc`, `.local`, `.localhost`, `.internal`, `.lan` or `.home.arpa`.
+3. **Nothing**, when the engine's address is not one of those: a name that exists only inside the cluster (`https://kubernetes.default.svc`), a private, shared (`100.64.0.0/10`), link-local or loopback address, a name with no dot, an address with a path (a proxy that serves many clusters under one origin: the origin names all of them, and not this one), or no address at all (Vault runs inside the cluster and uses its own). Omniview then has no audience to check, and **pins the first address that the Kubernetes plugin reports** for the connection, refusing a different one after that, instead.
+
+A wrong audience is worse than none. Omniview refuses every use of a token for a server outside its audience, so Vault's in-cluster address attested for a consumer whose kubeconfig has the public one would refuse every use of every token, where no audience only leaves the first-use pin in its place. That is why a private address is not attested even where it is also the address your kubeconfig has: say it with `kubernetes_audience` and it is. Set the setting too when your kubeconfig reaches the cluster at another name than Vault does (a load balancer, a VPN address).
+
+## AWS credentials
+
+With the `extended` profile the plugin also offers the roles of Vault's AWS secrets engine as `core.aws-credentials/v1`, for the mounts in the `aws_mounts` setting (none by default). The host has to take the AWS credential type, which is why the `basic` profile does not declare it.
+
+| Role type | Offered at | What Vault makes | Lifetime and revocation |
+| --- | --- | --- | --- |
+| `iam_user` | `<mount>/creds/<role>` | An IAM user and its access key | The engine's lease (`<mount>/config/lease`), which Vault renews and revokes; revoking deletes the user. The lease has to be no longer than the cap the host asks for (an hour by default): if it is, the plugin revokes it and refuses. |
+| `assumed_role`, `federation_token` | `<mount>/sts/<role>` | STS credentials: access key, secret and session token | The `ttl` parameter, else the role's `default_sts_ttl`, within the cap; AWS gives no less than 15 minutes. Vault leases them, but revoking the lease does not end them (AWS does, when they expire), so the plugin does not claim to have revoked them. |
+
+Parameters, all optional and for STS credentials only: `ttl`, `role_arn` (required when the role allows several roles to be assumed) and `role_session_name`. The credentials name no cluster, so they carry no target.
+
+## Profiles: what the plugin declares to the host
+
+What a plugin declares is fixed when Omniview binds it, before its settings are read, so the plugin chooses once, when it starts, from its environment (set it on the command that starts the host, as for the Kubernetes plugin's credential switch):
+
+| `OMNIVIEW_VAULT_ISSUER_PROFILE` | Declares | For |
+| --- | --- | --- |
+| `basic` (the default) | an issuer whose leases end of themselves (TTL-bound), with no typed parameters; the namespace and the cluster-wide binding are in the candidate | the host that is in development builds today, which serves nothing else |
+| `extended` | typed parameters (`namespace`, `cluster_role_binding`, `ttl`), explicit revocation through Vault, and the AWS issuer | a host that negotiates the SDK's parameters, serves revocation and takes the AWS credential type |
+
+A host that has not negotiated the parameters refuses a plugin that declares them, so `extended` does not load there. Both profiles list the same roles and make the same tokens.
+
+## What is not there yet
+
+- **A login to Vault that is not a token in a file.** Omniview cannot yet give one plugin's credential to another, so the plugin's own token comes from its settings. That goes when it can.
+- **AWS credentials on today's host.** The host that is in development does not take the AWS credential type yet, so only the `extended` profile declares them. They are tested against a real Vault and an emulator of AWS (LocalStack), not against AWS itself or against a host that serves them.
+- **Observing a revocation.** The plugin revokes and Vault answers when it is done; it does not declare that it can observe the state of a lease afterwards.
+
+## Developing
+
+[`docs/development.md`](docs/development.md) has the local environment (a Vault development server and a kind cluster, started by `hack/env.sh`), the tests, and how to run the plugin in a development instance of Omniview.
+
+```sh
+make check          # vet and the unit tests
+make env-up         # Vault (dev server, TLS, loopback) and a kind cluster, configured
+make integration    # the tests against that real Vault and cluster
+make env-down       # stops what env-up started, and nothing else
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

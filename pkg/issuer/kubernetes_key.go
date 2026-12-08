@@ -3,6 +3,11 @@ package issuer
 import (
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/omniviewdev/plugin-sdk/pkg/credential"
+
 	"github.com/omniviewdev/omniview-plugin-vault/pkg/vault"
 )
 
@@ -16,7 +21,8 @@ import (
 //
 //	kubernetes/creds/view?cluster_role_binding=true
 //
-// Under the Extended profile the same choice is the parameter of that name, and it overrides the key's.
+// Under the Extended profile the same choice is the parameter of that name, and it overrides the key's. Under the Standard
+// profile the candidate is only the mount, and the role is a parameter too (see standardKey).
 const (
 	credsSegment = "/creds/"
 	// clusterWide is the only option that a key carries.
@@ -56,4 +62,18 @@ func parseKey(text string) (key, bool) {
 		return key{}, false
 	}
 	return k, true
+}
+
+// standardKey is the key of a request under the Standard profile, whose candidate is a mount and whose role is a parameter. A
+// candidate that is not the path of a mount is one that was not offered; a role that is not a Vault role is invalid, which the
+// host's check of the declaration cannot tell.
+func standardKey(candidate string, parameters map[string]string) (key, error) {
+	if !vault.ValidMount(candidate) {
+		return key{}, status.Error(codes.NotFound, "")
+	}
+	role := parameters[ParamRole]
+	if !vault.ValidRole(role) {
+		return key{}, credential.ErrInvalidParameters
+	}
+	return key{Mount: candidate, Role: role, ClusterRoleBinding: false}, nil
 }

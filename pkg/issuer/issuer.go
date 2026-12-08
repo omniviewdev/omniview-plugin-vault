@@ -18,7 +18,9 @@ import (
 )
 
 // Profile is what the plugin declares to the host, which is fixed when the host binds the plugin and so cannot follow a
-// setting. It is chosen once, when the plugin starts (see ProfileEnvironment).
+// setting, or what the host offers: a plugin is not told what the host negotiated until after its declarations are made, and a
+// host that did not negotiate what a plugin declares fails the plugin's load. So the profile is chosen once, when the plugin
+// starts (see ProfileEnvironment), and the default is the one that every host loads.
 type Profile string
 
 const (
@@ -31,6 +33,12 @@ const (
 	// and the AWS secrets engine. A host that has not negotiated the parameters and the AWS credential type refuses a
 	// plugin that declares them, so this is for a host that has.
 	Extended Profile = "extended"
+	// Standard declares typed parameters (the role, the namespace and the cluster role binding) and the AWS secrets engine. The
+	// leases end of themselves (TTL-bound revocation), and a candidate is a mount, because the role is a parameter. It needs a
+	// host that has negotiated the parameters and the AWS credential type. It also declares the credential type of a Vault login
+	// (TokenType), which nothing reads yet: the issuers sign in with the development token of the settings, and take the login as
+	// an input in a release that follows.
+	Standard Profile = "standard"
 )
 
 // ProfileEnvironment names the environment variable that chooses the profile. It is read once, when the plugin starts: like
@@ -42,10 +50,12 @@ func ParseProfile(text string) (Profile, error) {
 	switch Profile(text) {
 	case "", Basic:
 		return Basic, nil
+	case Standard:
+		return Standard, nil
 	case Extended:
 		return Extended, nil
 	default:
-		return "", fmt.Errorf("%s is %q: it is %q or %q", ProfileEnvironment, text, Basic, Extended)
+		return "", fmt.Errorf("%s is %q: it is %q, %q or %q", ProfileEnvironment, text, Basic, Standard, Extended)
 	}
 }
 
@@ -69,13 +79,13 @@ type Deps struct {
 	Log Logger
 }
 
-// All are the issuers that the plugin declares under the profile. The AWS issuer is declared only by the Extended profile: a host that
-// has not negotiated the AWS credential type refuses the declarations of a plugin that names it, and the Basic profile is what such
-// a host can load.
+// All are the issuers that the plugin declares under the profile. The AWS issuer is declared only by the Standard and Extended
+// profiles: a host that has not negotiated the AWS credential type refuses the declarations of a plugin that names it, and the Basic
+// profile is what such a host can load.
 func All(deps Deps, profile Profile) []credential.Issuer {
 	issuers := []credential.Issuer{Kubernetes(deps, profile)}
-	if profile == Extended {
-		issuers = append(issuers, AWS(deps))
+	if profile == Standard || profile == Extended {
+		issuers = append(issuers, AWS(deps, profile))
 	}
 	return issuers
 }

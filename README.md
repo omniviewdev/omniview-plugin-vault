@@ -2,7 +2,7 @@
 
 A HashiCorp Vault plugin for Omniview. It lets the connections of other plugins authenticate with short-lived credentials that Vault makes for them, so that nobody has to keep a long-lived token or key on disk.
 
-It is an **issuer**: Vault's secrets engines make the credentials, the plugin hands them to Omniview, and Omniview serves them to the plugins whose connections are bound to one. Today it issues **Kubernetes service account tokens** (`core.bearer/v1`) from Vault's [Kubernetes secrets engine](https://developer.hashicorp.com/vault/docs/secrets/kubernetes), which the Kubernetes plugin takes for its connections, and, with the `extended` profile, **AWS credentials** (`core.aws-credentials/v1`) from Vault's [AWS secrets engine](https://developer.hashicorp.com/vault/docs/secrets/aws) (see [AWS credentials](#aws-credentials)).
+It is an **issuer**: Vault's secrets engines make the credentials, the plugin hands them to Omniview, and Omniview serves them to the plugins whose connections are bound to one. Today it issues **Kubernetes service account tokens** (`core.bearer/v1`) from Vault's [Kubernetes secrets engine](https://developer.hashicorp.com/vault/docs/secrets/kubernetes), which the Kubernetes plugin takes for its connections, and, with the `standard` or the `extended` profile, **AWS credentials** (`core.aws-credentials/v1`) from Vault's [AWS secrets engine](https://developer.hashicorp.com/vault/docs/secrets/aws) (see [AWS credentials](#aws-credentials)).
 
 > **Status: development.** The plugin signs in to Vault with a token that you give it in its settings (a file or an environment variable). That is a stand-in: when Omniview can give a plugin a credential for another plugin, Vault's login becomes one, and those settings go away. See [What is not there yet](#what-is-not-there-yet).
 
@@ -58,7 +58,7 @@ The plugin's settings are in Omniview, under the plugin. The token settings are 
 | `vault_namespace` | none | A Vault namespace (Vault Enterprise, HCP Vault). |
 | `mounts` | `kubernetes` | The mounts of Kubernetes secrets engines whose roles are offered. |
 | `kubernetes_audience` | none | For a Kubernetes mount, the address at which your kubeconfig reaches its cluster, written `mount=origin`, such as `kubernetes=https://api.prod.example.com:6443`. See [Which cluster a token is for](#which-cluster-a-token-is-for-the-audience). |
-| `aws_mounts` | none | The mounts of AWS secrets engines whose roles are offered (the `extended` profile only; see [AWS credentials](#aws-credentials)). |
+| `aws_mounts` | none | The mounts of AWS secrets engines whose roles are offered (the `standard` and `extended` profiles only; see [AWS credentials](#aws-credentials)). |
 | `kubernetes_namespace` | `default` | The namespace to make service accounts in when a role allows several and the request does not name one. |
 | `request_timeout` | 15 | Seconds to wait for each answer of Vault, from 1 to 120. |
 
@@ -106,7 +106,7 @@ A wrong audience is worse than none. Omniview refuses every use of a token for a
 
 ## AWS credentials
 
-With the `extended` profile the plugin also offers the roles of Vault's AWS secrets engine as `core.aws-credentials/v1`, for the mounts in the `aws_mounts` setting (none by default). The host has to take the AWS credential type, which is why the `basic` profile does not declare it.
+With the `standard` or the `extended` profile the plugin also offers Vault's AWS secrets engines as `core.aws-credentials/v1`, for the mounts in the `aws_mounts` setting (none by default). The host has to take the AWS credential type, which is why the `basic` profile does not declare it. In the `extended` profile each role is a candidate; in the `standard` profile each mount is, and the role is the `role` parameter (see [Profiles](#profiles-what-the-plugin-declares-to-the-host)), so that Vault is not asked what roles it has.
 
 | Role type | Offered at | What Vault makes | Lifetime and revocation |
 | --- | --- | --- | --- |
@@ -117,19 +117,37 @@ Parameters, all optional and for STS credentials only: `ttl`, `role_arn` (requir
 
 ## Profiles: what the plugin declares to the host
 
-What a plugin declares is fixed when Omniview binds it, before its settings are read, so the plugin chooses once, when it starts, from its environment (set it on the command that starts the host, as for the Kubernetes plugin's credential switch):
+What a plugin declares is fixed when Omniview binds it, before its settings are read, and the plugin is not told what the host offers until after that, so the plugin chooses once, when it starts, from its environment (set it on the command that starts the host, as for the Kubernetes plugin's credential switch):
 
 | `OMNIVIEW_VAULT_ISSUER_PROFILE` | Declares | For |
 | --- | --- | --- |
 | `basic` (the default) | an issuer whose leases end of themselves (TTL-bound), with no typed parameters; the namespace and the cluster-wide binding are in the candidate | the host that is in development builds today, which serves nothing else |
+| `standard` | typed parameters, the AWS issuer, and leases that end of themselves (TTL-bound); a candidate is a mount, and the role is a parameter | a host that negotiates the SDK's parameters and takes the AWS credential type |
 | `extended` | typed parameters (`namespace`, `cluster_role_binding`, `ttl`), explicit revocation through Vault, and the AWS issuer | a host that negotiates the SDK's parameters, serves revocation and takes the AWS credential type |
 
-A host that has not negotiated the parameters refuses a plugin that declares them, so `extended` does not load there. Both profiles list the same roles and make the same tokens.
+A host that has not negotiated the parameters and the AWS credential type refuses a plugin that declares them, so `standard` and `extended` do not load there (Omniview fails the plugin's load). The plugin cannot detect that, so `basic` stays the default until a release of Omniview that offers them is the floor, and the default then moves to `standard`. `basic` and `extended` list the same roles and make the same tokens.
+
+### The `standard` profile
+
+The Kubernetes and the AWS issuers of this profile take these parameters, which Omniview asks the person for when they make a credential:
+
+| Issuer | Parameter | |
+| --- | --- | --- |
+| `kubernetes` | `role` | required: the role of the engine |
+| | `namespace` | the namespace to make the service account in (else the one the role allows, else the `kubernetes_namespace` setting) |
+| | `cluster_role_binding` | `true` to bind the service account in the whole cluster (a role that binds a ClusterRole) |
+| `aws` | `role` | required: the role of the engine |
+| | `role_arn` | the role to assume, for an STS role that allows several |
+| | `role_session_name` | the name of the session of an assumed role |
+
+The candidates are the mounts of the `mounts` and the `aws_mounts` settings: Vault is not asked for them, and no token is needed to see them. The role is a value that you give, as in Vault's own commands, so it is not listed; there is no `ttl` parameter, because the cap that Omniview sets on a lease is the limit, and the role's own default is what is asked for within it. The leases end of themselves: Omniview does not ask Vault to revoke one when it lets go of it, so the service account or the IAM user that Vault made lives until its lease ends (Vault's engine lease for an IAM user's key, the role's TTL for the rest).
+
+**The login to Vault (not read yet).** The profile also declares a credential type that this plugin owns, `vault.token/v1`: an `address` (the Vault server, which has to be one that a token may be sent to: `https`, or `http` on the loopback interface), a `token` (secret) and an optional `namespace`. It is the login to Vault that is to replace the token settings, with the address stored alongside the token so that no setting can send the token elsewhere. **Nothing reads it in this release:** the issuers sign in with the development token of the settings, and declare no input. A release that follows declares the login as an input of both issuers, which has the issuers sign in with the credential that Omniview gives for it, and the token settings go away. (An issuer that declares an input is served by a host only when it binds inputs, which is why that waits for the host.)
 
 ## What is not there yet
 
-- **A login to Vault that is not a token in a file.** Omniview cannot yet give one plugin's credential to another, so the plugin's own token comes from its settings. That goes when it can.
-- **AWS credentials on today's host.** The host that is in development does not take the AWS credential type yet, so only the `extended` profile declares them. They are tested against a real Vault and an emulator of AWS (LocalStack), not against AWS itself or against a host that serves them.
+- **A login to Vault that is not a token in a file.** Omniview cannot yet give one plugin's credential to another, so the plugin's own token comes from its settings, in every profile. The `standard` profile declares the type of the login, which nothing reads yet, and no input. That goes when it can.
+- **AWS credentials on today's host.** The host that is in development does not take the AWS credential type yet, so only the `standard` and `extended` profiles declare them. They are tested against a real Vault and an emulator of AWS (LocalStack), not against AWS itself or against a host that serves them. Nothing consumes them yet either: no plugin has a slot for the type.
 - **Observing a revocation.** The plugin revokes and Vault answers when it is done; it does not declare that it can observe the state of a lease afterwards.
 
 ## Developing

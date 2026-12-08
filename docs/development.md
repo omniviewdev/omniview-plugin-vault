@@ -22,7 +22,7 @@ The plugin is built like the other plugins: `go build -o bin/plugin ./pkg`. Ever
 make check          # go vet, and go test ./... -count=1
 ```
 
-The unit tests run the issuers behind the SDK's own transports (`credentialtest`, the test host of the plugin SDK) in front of `pkg/vault/vaulttest`, a small Vault server over TLS. It answers the way a real server does (its answers were recorded from Vault 1.21, including the errors), and it is a test double: it makes up tokens that no cluster accepts. The host that is scripted offers only what a development instance of Omniview offers today, for the basic profile, and everything, for the extended one. `hack/envtest` runs `hack/env.sh` itself (`down` and `up`) with stand-ins for the tools that it drives, to test what it does to directories, clusters, containers and processes without making any.
+The unit tests run the issuers behind the SDK's own transports (`credentialtest`, the test host of the plugin SDK) in front of `pkg/vault/vaulttest`, a small Vault server over TLS. It answers the way a real server does (its answers were recorded from Vault 1.21, including the errors), and it is a test double: it makes up tokens that no cluster accepts. The host that is scripted offers only what a development instance of Omniview offers today, for the basic profile, and everything, for the standard and the extended ones. `hack/envtest` runs `hack/env.sh` itself (`down` and `up`) with stand-ins for the tools that it drives, to test what it does to directories, clusters, containers and processes without making any.
 
 ### Against a real Vault and a real cluster
 
@@ -54,6 +54,8 @@ vault write kubernetes/creds/view kubernetes_namespace=default
 ```
 
 The integration tests issue tokens through the plugin and use them against the cluster (`kubectl auth whoami`'s own request, and what the role may read), check the expiry against the token's own `exp`, look at what Vault says of the lease (it cannot be renewed), revoke and wait for the cluster to reject the token, and check what each refusal of Vault reaches Omniview as. For the role `existing` they check that the plugin does not say that it revoked the token (the extended profile answers that it cannot tell), and that the cluster goes on accepting the token for much longer than it takes to stop accepting that of a deleted service account, even after Vault itself has revoked the lease. The kind cluster is at a loopback address, which the plugin does not attest as the audience unless `kubernetes_audience` says it, and the tests check both. They are behind the `integration` build tag and the `OMNIVIEW_VAULT_INTEGRATION` variable, so `go test ./...` never runs them.
+
+`integration_standard_test.go` runs the `standard` profile the same way: the role is the parameter of the request, the cluster accepts the token that Vault made for it (in one namespace and cluster-wide), the AWS credentials are the ones that the emulator knows for an IAM user's role and for an STS role, and the refusals reach Omniview as their classes.
 
 The AWS integration tests (`integration_aws_test.go`) issue through the plugin from the real engine, whose calls to IAM and STS go to LocalStack: STS credentials are checked with `sts:GetCallerIdentity` (the emulator knows them as the session of the role that Vault assumed, with the session name that was asked), an IAM user's key is checked the same way, renewed and revoked (the IAM user is gone from the emulator afterwards), an engine lease that is longer than the cap is revoked and refused, and each refusal of Vault reaches Omniview as its class. What LocalStack enforces and what it does not: it keeps the users, keys and sessions that it is asked to make and names the identity of a key that it made; it does not check the signature of a request, and it does not refuse a key that it does not know (after a revocation it answers a default identity). So the tests show that the credentials are the ones Vault's role makes and that a revocation deletes the user, and cannot show that AWS refuses a request signed with a revoked key.
 
@@ -103,7 +105,7 @@ The plugin is linked into a development workspace with the Kubernetes plugin (`f
 
 4. Revoke that lease in Vault (`vault write sys/leases/revoke lease_id=... sync=true`, as an administrator) and wait a few seconds. The next `CheckConnection` answered `UNAUTHORIZED`: the plugin presents the token that Vault made, and not the client certificate of the kubeconfig, which would have gone on working. The host then asked for a new lease: `credentials list` showed a new expiry, Vault a new lease, and `CheckConnection` answered `CONNECTED` again.
 
-Not run: the extended profile in a host (a host that does not negotiate the parameters refuses its declarations, so it needs one that does).
+Not run: the `standard` and the `extended` profiles in a host (a host that does not negotiate the parameters and the AWS credential type refuses their declarations, so it needs one that does). Trying `standard` needs a host that offers the parameters (the typed-parameters work of Omniview's credential broker). Start the host with `OMNIVIEW_VAULT_ISSUER_PROFILE=standard`; a credential is then made with the `role` (and the other typed values) as the recipe's issuer parameters instead of a role in the candidate.
 
 ## Packaging
 

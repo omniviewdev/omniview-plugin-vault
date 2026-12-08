@@ -13,6 +13,7 @@ import (
 
 	"github.com/omniviewdev/plugin-sdk/pkg/credential"
 
+	"github.com/omniviewdev/omniview-plugin-vault/pkg/config"
 	"github.com/omniviewdev/omniview-plugin-vault/pkg/vault"
 )
 
@@ -42,21 +43,32 @@ const (
 )
 
 // aws issues the credentials of Vault's AWS secrets engine.
-type aws struct{ Deps }
+type aws struct {
+	Deps
+	profile Profile
+}
 
 // AWS is the issuer of AWS credentials (core.aws-credentials/v1) from the roles of Vault's AWS secrets engine: an IAM user and an
 // access key for a role of that type (a lease, which can be renewed and revoked), and STS credentials for a role that assumes a role
 // or federates a user (these end when AWS ends them, and nothing revokes them). It needs a host that negotiated the AWS credential type, so only the
-// Extended profile declares it.
-func AWS(deps Deps) credential.Issuer {
-	a := &aws{Deps: deps}
-	return credential.Issuer{
+// Standard and Extended profiles declare it (see All). The Standard profile's leases end of themselves, and a lease of an IAM user's
+// key is not revoked in Vault when the host lets go of it.
+func AWS(deps Deps, profile Profile) credential.Issuer {
+	a := &aws{Deps: deps, profile: profile}
+	issuer := credential.Issuer{
 		ID: AWSID, Produces: credential.TypeAWSCredentials, Revocation: credential.Explicit,
 		Parameters: []credential.Field{
 			{Name: ParamTTL, Format: "duration"}, {Name: ParamRoleARN, Format: "aws-arn"}, {Name: ParamRoleSessionName, Format: "text"},
 		},
 		Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
 	}
+	if profile == Standard {
+		issuer.Parameters = []credential.Field{
+			{Name: ParamRole, Required: true, Format: "vault-role"}, {Name: ParamRoleARN, Format: "aws-arn"}, {Name: ParamRoleSessionName, Format: "text"},
+		}
+		issuer.Revocation, issuer.Revoke = credential.TTLBound, nil
+	}
+	return issuer
 }
 
 // awsKey is a candidate key: the path that Vault serves the credentials of a role at, as the Kubernetes issuer's is.
@@ -137,11 +149,15 @@ func readAWSRoles(ctx context.Context, client *vault.Client, mount string, names
 	return found
 }
 
-// discover lists the roles of the configured AWS mounts as candidates, as the Kubernetes issuer does. None is configured by default.
+// discover lists the roles of the configured AWS mounts as candidates, as the Kubernetes issuer does; under the Standard profile it
+// lists the mounts and does not ask Vault. None is configured by default.
 func (a *aws) discover(ctx context.Context) ([]credential.Candidate, error) {
 	s := a.Settings()
 	if len(s.AWSMounts) == 0 {
 		return nil, nil
+	}
+	if a.profile == Standard {
+		return a.mounts(ctx, s), nil
 	}
 	client, err := a.Client(s)
 	if err != nil {
@@ -256,9 +272,9 @@ func awsOptionsOf(parameters map[string]string) (awsOptions, error) {
 
 func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential.IssueResult, error) {
 	started := a.Now()
-	offered, ok := parseAWSKey(in.CandidateKey)
-	if !ok {
-		return nil, status.Error(codes.NotFound, "") // Not a candidate that this issuer offers.
+	offered, err := a.requested(in)
+	if err != nil {
+		return nil, err // Not a candidate that this issuer offers, or a role that is not one.
 	}
 	opts, err := awsOptionsOf(in.Parameters)
 	if err != nil {
@@ -272,6 +288,9 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 	var role *awsRole
 	if secret, readErr := client.Read(ctx, offered.Mount+"/roles/"+offered.Role); readErr == nil && secret != nil {
 		role = awsRoleOf(secret.Data)
+	}
+	if a.profile == Standard && role.sts() {
+		offered.Kind = awsSTS // The role is the person's to name, so what it makes is only known now.
 	}
 	sts := offered.Kind == awsSTS || role.sts()
 	body := map[string]any{}
@@ -333,6 +352,44 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 	a.Log.Infow(ctx, "issued AWS credentials", "lease", secret.LeaseID, "mount", offered.Mount, "role", offered.Role, "kind", offered.Kind,
 		"arn", arn, "expires", expires, "renewable", secret.Renewable)
 	return awsLease(accessKey, secretKey, session, secret, expires), nil
+}
+
+// mounts offers the AWS mounts of the settings as candidates, which is all that the Standard profile has to offer (see
+// kubernetes.mounts): the role is a parameter of the request.
+func (a *aws) mounts(ctx context.Context, s config.Settings) []credential.Candidate {
+	var out []credential.Candidate
+	for _, mount := range s.AWSMounts {
+		if !vault.ValidMount(mount) {
+			a.Log.Warnw(ctx, "a mount in the settings is not a path of a mount", "mount", mount)
+			continue
+		}
+		out = append(out, credential.Candidate{Key: mount, Metadata: credential.Metadata{
+			Type: credential.TypeAWSCredentials, IdentityLabel: text(fmt.Sprintf("AWS credentials (AWS secrets engine %s/)", mount), credentialLabelBytes),
+			Provenance: text(fmt.Sprintf("HashiCorp Vault, AWS secrets engine %s/", mount), credentialLabelBytes), PrivilegeTier: nil, TargetClaims: nil,
+		}})
+	}
+	slices.SortFunc(out, func(x, y credential.Candidate) int { return strings.Compare(x.Key, y.Key) })
+	return slices.CompactFunc(out, func(x, y credential.Candidate) bool { return x.Key == y.Key })
+}
+
+// requested is the role that a request is for: under the Standard profile the candidate is the mount and the role is the
+// parameter of that name, and under the Extended profile the candidate is the path of the role. A request for what this issuer
+// did not offer is not found.
+func (a *aws) requested(in credential.IssueRequest) (awsKey, error) {
+	if a.profile != Standard {
+		offered, ok := parseAWSKey(in.CandidateKey)
+		if !ok {
+			return awsKey{}, status.Error(codes.NotFound, "")
+		}
+		return offered, nil
+	}
+	if !vault.ValidMount(in.CandidateKey) {
+		return awsKey{}, status.Error(codes.NotFound, "")
+	}
+	if role := in.Parameters[ParamRole]; vault.ValidRole(role) {
+		return awsKey{Mount: in.CandidateKey, Kind: awsCreds, Role: role}, nil
+	}
+	return awsKey{}, credential.ErrInvalidParameters
 }
 
 // awsLease is the credential that the host is given for what Vault made. STS credentials (they hold a session token) have a lease in

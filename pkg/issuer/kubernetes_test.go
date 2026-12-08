@@ -67,7 +67,7 @@ func TestWhatEachProfileDeclares(t *testing.T) {
 }
 
 func TestProfilesAreReadFromTheEnvironmentValue(t *testing.T) {
-	for text, want := range map[string]issuer.Profile{"": issuer.Basic, "basic": issuer.Basic, "extended": issuer.Extended} {
+	for text, want := range map[string]issuer.Profile{"": issuer.Basic, "basic": issuer.Basic, "standard": issuer.Standard, "extended": issuer.Extended} {
 		got, err := issuer.ParseProfile(text)
 		if err != nil || got != want {
 			t.Errorf("ParseProfile(%q) = %q, %v", text, got, err)

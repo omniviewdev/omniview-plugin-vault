@@ -54,7 +54,7 @@ func (r *rig) issueAWS(key string, attempt credentialtest.Attempt) (credentialte
 	}
 	var lease credential.Lease
 	attempt.Lease = &lease
-	result, err := r.h.Issue(r.t.Context(), issuer.AWSID, key, attempt)
+	result, err := r.h.Issue(r.t.Context(), issuer.AWSID, key, r.signedIn(attempt))
 	r.t.Cleanup(lease.Wipe)
 	return result, lease, err
 }

@@ -243,19 +243,44 @@ func (c *Client) Revoke(ctx context.Context, leaseID string) error {
 	return err
 }
 
-// TokenValid says whether Vault accepts the client's token. It tells a token that Vault does not know, or that has expired,
-// from one that Vault knows and whose policies do not allow a request.
+// TokenValid says whether Vault accepts the client's token, and is false only when Vault says that it does not know it: it never made
+// it, or the token has expired or been revoked (see Error.UnknownToken). It asks for the token's own lookup, which Vault's default policy
+// allows. A token made without the default policy (`vault token create -no-default-policy`) may not look itself up unless its own policy
+// says so, and Vault refuses the lookup as it refuses any request that a policy does not allow, with a 403 that does not call the token
+// invalid: that is a token that Vault knows, so it is told as one that is accepted, and the refusal of a request that it made is a
+// grant for a person to give and not a sign-in.
 func (c *Client) TokenValid(ctx context.Context) (bool, error) {
 	_, err := c.do(ctx, http.MethodGet, "auth/token/lookup-self", nil, nil)
 	var failure *Error
 	switch {
 	case err == nil:
 		return true, nil
-	case errors.As(err, &failure) && failure.Status == http.StatusForbidden:
+	case errors.As(err, &failure) && failure.UnknownToken():
 		return false, nil
+	case errors.As(err, &failure) && failure.Status == http.StatusForbidden:
+		return true, nil
 	default:
 		return false, err
 	}
+}
+
+// TokenLife is how long Vault says that the client's token has to live, and zero for a token that does not end (a root token). A token
+// that Vault does not accept, or whose policies do not let it look itself up (see TokenValid), is an *Error with status 403. Vault revokes
+// what a token made when the token ends, so a lease cannot be relied on for longer than this.
+func (c *Client) TokenLife(ctx context.Context) (time.Duration, error) {
+	secret, err := c.Read(ctx, "auth/token/lookup-self")
+	if err != nil {
+		return 0, err
+	}
+	ttl, ok := secret.Data["ttl"].(json.Number)
+	if !ok {
+		return 0, &AnswerError{Reason: "the lookup of the token says nothing of how long it lives"}
+	}
+	seconds, err := ttl.Int64()
+	if err != nil || seconds < 0 {
+		return 0, &AnswerError{Reason: "the time that the token lives is not a number of seconds"}
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query map[string]string, data map[string]any) (*Secret, error) {
@@ -337,7 +362,8 @@ func briefly(messages []string) []string {
 type Error struct {
 	// Status is the HTTP status code.
 	Status int
-	// Messages is Vault's own text, shortened. It is for a log or a person and not for a program to match.
+	// Messages is Vault's own text, shortened. It is for a log or a person and not for a program to match, with one exception, which is
+	// UnknownToken: the plugin reads whether Vault calls the token invalid, and nothing else of what Vault says.
 	Messages []string
 }
 
@@ -346,6 +372,24 @@ func (e *Error) Error() string {
 		return fmt.Sprintf("vault: HTTP %d", e.Status)
 	}
 	return fmt.Sprintf("vault: HTTP %d: %s", e.Status, strings.Join(e.Messages, "; "))
+}
+
+// UnknownToken says whether the answer is Vault saying that it does not know the token: the token never was one of Vault's, or it has
+// expired or been revoked. Vault answers 403 for that and for a policy that does not allow the request, and tells them apart only in its
+// text: an unknown token is refused with "permission denied" and "invalid token", where a policy refuses with "permission denied" alone
+// (Vault 1.21 answers so for a token that was never made, one that has expired and one that was revoked). A 403 that does not say so is
+// a token that Vault knows, whatever else the answer says or lacks: that errs toward asking a person for access, which leaves the login
+// as it is, and not toward telling a person to sign in again, which marks the login as one that has to be replaced.
+func (e *Error) UnknownToken() bool {
+	if e.Status != http.StatusForbidden {
+		return false
+	}
+	for _, message := range e.Messages {
+		if strings.Contains(message, "invalid token") {
+			return true
+		}
+	}
+	return false
 }
 
 // TransportError is a request that did not get an answer: the server cannot be reached or did not answer in time, or its

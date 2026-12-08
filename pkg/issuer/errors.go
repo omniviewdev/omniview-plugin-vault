@@ -18,8 +18,10 @@ import (
 // the host reads the class to decide whether to ask again. What a failure is mapped to, and what the host then does:
 //
 //	no token to sign in to Vault with                     a sign-in is required: the host parks the credential until a person resets it
-//	Vault does not know the token, or it has expired      the same
-//	Vault knows the token and its policies refuse         access is required: the host asks again after a wait
+//	Vault says that it does not know the token            the same (it has expired, was revoked or never was: see vault.Error)
+//	Vault knows the token and its policies refuse         access is required: the host asks again after a wait. That includes the
+//	                                                      lookup of the token's own life, which a token made without Vault's default
+//	                                                      policy is not allowed unless its policy allows auth/token/lookup-self
 //	the role, the mount or the lease is not there         not found: the issuer no longer has what it was asked for
 //	Vault refuses the request as invalid                  invalid parameters: refused for good, and the credential is parked
 //	an answer that is not what Vault says                 data loss: refused for good (for discovery, an answer that is invalid)
@@ -69,7 +71,8 @@ func refusal(ctx context.Context, client *vault.Client, refused *vault.Error) er
 	switch refused.Status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		// Vault answers 403 both for a token it does not know and for a policy that does not allow the request. The one is
-		// for a person to sign in again, the other for a person to grant access.
+		// for a person to sign in again, the other for a person to grant access. TokenValid tells them apart, and does not take a
+		// token that may not look itself up (one made without the default policy) for one that Vault does not know.
 		if client != nil {
 			if valid, err := client.TokenValid(ctx); err == nil && !valid {
 				return signIn()

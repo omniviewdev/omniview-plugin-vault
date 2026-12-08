@@ -43,8 +43,8 @@ func TestStandardDeclaresTypedParametersAndLeasesThatEndOfThemselves(t *testing.
 			declared.Discover == nil || declared.Issue == nil || declared.Renew == nil || len(declared.Interaction) != 0 {
 			t.Errorf("%s: %+v", declared.ID, declared)
 		}
-		if len(declared.Requires) != 0 {
-			t.Errorf("%s declares an input that nothing reads yet, which a host that does not bind inputs would not serve: %+v", declared.ID, declared.Requires)
+		if len(declared.Requires) != 1 || declared.Requires[0].Name != issuer.InputName || !slices.Equal(declared.Requires[0].Accepts, []string{issuer.TokenType}) {
+			t.Errorf("%s takes the Vault login as its one input: %+v", declared.ID, declared.Requires)
 		}
 	}
 }
@@ -149,7 +149,7 @@ func TestStandardIssuesTheRoleThatTheParameterNamesAndTheLeaseEndsOfItself(t *te
 		t.Errorf("the request to Vault: %s %v", request.Path, request.Body)
 	}
 	if request.Token != issuerToken {
-		t.Error("in this release the plugin signs in with the token of the settings")
+		t.Error("the plugin signs in with the token of the login that the host gave it")
 	}
 	made := r.vault.Leases()
 	if len(made) != 1 || tokenOf(lease) != made[0].Token {
@@ -193,20 +193,20 @@ func TestStandardRefusesARoleThatIsNotOneBeforeVaultIsAsked(t *testing.T) {
 	}
 }
 
-func TestStandardTakesTheTokenOfTheSettingsAtEachCallAndHoldsAnInvalidOneToTheClassOfItsCause(t *testing.T) {
+func TestStandardIgnoresTheTokenOfTheSettingsAndSignsInWithTheLoginOfTheHost(t *testing.T) {
 	r := newRig(t, issuer.Standard)
 	if err := os.WriteFile(r.tokenFile, []byte("hvs.not-the-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := r.issue("kubernetes", credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role": "view"}})
-	if got := seen(err); got != "sign-in required" {
-		t.Errorf("a token that Vault does not know: %s (%v)", got, err)
+	r.set(func(s *config.Settings) { s.TokenEnv = "SOME_TOKEN_VARIABLE" })
+
+	if _, _, err := r.issue("kubernetes", credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role": "view"}}); err != nil {
+		t.Fatalf("the token file of the settings is not what the plugin signs in with: %v", err)
 	}
-	if err := os.WriteFile(r.tokenFile, []byte(issuerToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := r.issueOffered("kubernetes", credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role": "view"}}); err != nil {
-		t.Errorf("the token that was put back: %v", err)
+	for _, request := range r.vault.Requests() {
+		if request.Token != issuerToken {
+			t.Errorf("a request to Vault was signed in with another token than the login's: %s", request.Path)
+		}
 	}
 }
 

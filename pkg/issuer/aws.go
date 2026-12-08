@@ -60,7 +60,7 @@ func AWS(deps Deps, profile Profile) credential.Issuer {
 		Parameters: []credential.Field{
 			{Name: ParamTTL, Format: "duration"}, {Name: ParamRoleARN, Format: "aws-arn"}, {Name: ParamRoleSessionName, Format: "text"},
 		},
-		Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
+		Requires: inputs(profile), Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
 	}
 	if profile == Standard {
 		issuer.Parameters = []credential.Field{
@@ -280,10 +280,11 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 	if err != nil {
 		return nil, err
 	}
-	client, err := a.Client(a.Settings())
+	sess, err := a.connect(ctx, a.profile, in.Input)
 	if err != nil {
-		return nil, failure(ctx, nil, err)
+		return nil, err
 	}
+	client, limit := sess.client, sess.limit(in.MaxTTL)
 
 	var role *awsRole
 	if secret, readErr := client.Read(ctx, offered.Mount+"/roles/"+offered.Role); readErr == nil && secret != nil {
@@ -300,8 +301,12 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 		if wanted == 0 && role != nil {
 			wanted = role.defaultTTL
 		}
-		ttl, fits := asked(wanted, in.MaxTTL)
+		ttl, fits := asked(wanted, limit)
 		if !fits || (ttl > 0 && ttl < awsMinSTSTTL) {
+			if sess.shortens(in.MaxTTL) {
+				a.Log.Warnw(ctx, "the Vault login ends too soon for STS credentials to be asked of it", "shortest", awsMinSTSTTL, "left", sess.life)
+				return nil, sess.signIn()
+			}
 			a.Log.Warnw(ctx, "the lease cap of the host is shorter than STS credentials can be asked to last", "shortest", awsMinSTSTTL, "cap", in.MaxTTL)
 			return nil, credential.ErrInvalidParameters
 		}
@@ -327,7 +332,7 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 				return nil, status.Error(codes.NotFound, "")
 			}
 		}
-		return nil, failure(ctx, client, err)
+		return nil, sess.fail(ctx, err)
 	}
 	accessKey, _ := secret.Data["access_key"].(string)
 	secretKey, _ := secret.Data["secret_key"].(string)
@@ -337,10 +342,13 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 		a.Log.Warnw(ctx, "the answer of Vault holds no usable credentials", "mount", offered.Mount, "role", offered.Role)
 		return nil, status.Error(codes.DataLoss, "")
 	}
-	if in.MaxTTL > 0 && secret.Duration > in.MaxTTL-capSlack {
+	if limit > 0 && secret.Duration > limit-capSlack {
 		discardLease(ctx, a.Log, client, secret.LeaseID)
 		a.Log.Warnw(ctx, "the credentials that Vault made last longer than the host allows: the lease of the engine (config/lease) has to be shorter",
-			"mount", offered.Mount, "role", offered.Role, "lasts", secret.Duration, "cap", in.MaxTTL)
+			"mount", offered.Mount, "role", offered.Role, "lasts", secret.Duration, "cap", limit)
+		if sess.shortens(in.MaxTTL) && !sts {
+			return nil, sess.signIn() // The login ends before the key's lease would: Vault would revoke the key with the login.
+		}
 		if sts {
 			return nil, status.Error(codes.DataLoss, "")
 		}
@@ -418,13 +426,17 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 	if err != nil || state.AccessKeyID == "" || state.SecretAccessKey == "" {
 		return nil, status.Error(codes.FailedPrecondition, "") // The lease was not renewable when it was made: the host makes a new one.
 	}
-	increment, fits := within(op.MaxTTL)
-	if !fits {
-		return nil, credential.ErrInvalidParameters
-	}
-	client, err := a.Client(a.Settings())
+	sess, err := a.connect(ctx, a.profile, op.Input)
 	if err != nil {
-		return nil, failure(ctx, nil, err)
+		return nil, err
+	}
+	client, limit := sess.client, sess.limit(op.MaxTTL)
+	increment, fits := within(limit)
+	if !fits {
+		if sess.shortens(op.MaxTTL) {
+			return nil, sess.signIn()
+		}
+		return nil, credential.ErrInvalidParameters
 	}
 	secret, err := client.Renew(ctx, state.Lease, increment)
 	if err != nil {
@@ -432,10 +444,10 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 		if badRequest(err) || notFound(err) {
 			return nil, status.Error(codes.FailedPrecondition, "") // It cannot be renewed (it is gone, or never could be): the host makes a new one.
 		}
-		return nil, failure(ctx, client, err)
+		return nil, sess.fail(ctx, err)
 	}
-	if secret.Duration <= 0 || (op.MaxTTL > 0 && secret.Duration > op.MaxTTL-capSlack) {
-		a.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", op.MaxTTL)
+	if secret.Duration <= 0 || (limit > 0 && secret.Duration > limit-capSlack) {
+		a.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", limit)
 		return nil, status.Error(codes.DataLoss, "")
 	}
 	if secret.LeaseID != "" {

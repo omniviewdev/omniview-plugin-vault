@@ -64,7 +64,7 @@ func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 	k := &kubernetes{Deps: deps, profile: profile}
 	issuer := credential.Issuer{
 		ID: KubernetesID, Produces: credential.TypeBearer, Revocation: credential.TTLBound,
-		Discover: k.discover, Issue: k.issue, Renew: k.renew,
+		Requires: inputs(profile), Discover: k.discover, Issue: k.issue, Renew: k.renew,
 	}
 	switch profile {
 	case Standard:
@@ -331,10 +331,11 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 		// still Vault's to say. It is noted because it is likely a mistake.
 		k.Log.Debugw(ctx, "a candidate is of a mount that the settings no longer list", "mount", offered.Mount)
 	}
-	client, err := k.Client(s)
+	sess, err := k.connect(ctx, k.profile, in.Input)
 	if err != nil {
-		return nil, failure(ctx, nil, err)
+		return nil, err
 	}
+	client, limit := sess.client, sess.limit(in.MaxTTL)
 
 	r := k.readRole(ctx, client, offered)
 	if opts.clusterRoleBinding && r != nil && !r.bindsInCluster() {
@@ -346,8 +347,12 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 	if wanted == 0 && r != nil {
 		wanted = r.defaultTTL
 	}
-	ttl, fits := asked(wanted, in.MaxTTL)
+	ttl, fits := asked(wanted, limit)
 	if !fits || (ttl > 0 && ttl < kubernetesMinTTL) {
+		if sess.shortens(in.MaxTTL) {
+			k.Log.Warnw(ctx, "the Vault login ends too soon for a Kubernetes token to be asked of it", "shortest", kubernetesMinTTL, "left", sess.life)
+			return nil, sess.signIn()
+		}
 		k.Log.Warnw(ctx, "the lease cap of the host is shorter than a Kubernetes token can be asked to last", "shortest", kubernetesMinTTL, "cap", in.MaxTTL)
 		return nil, credential.ErrInvalidParameters
 	}
@@ -363,7 +368,7 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 		if badRequest(err) && k.roleGone(ctx, client, offered) {
 			return nil, status.Error(codes.NotFound, "")
 		}
-		return nil, failure(ctx, client, err)
+		return nil, sess.fail(ctx, err)
 	}
 	token, _ := secret.Data["service_account_token"].(string)
 	if token == "" || secret.LeaseID == "" || secret.Duration <= 0 {
@@ -371,9 +376,9 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 		k.Log.Warnw(ctx, "the answer of Vault holds no usable token", "mount", offered.Mount, "role", offered.Role)
 		return nil, status.Error(codes.DataLoss, "")
 	}
-	if in.MaxTTL > 0 && secret.Duration > in.MaxTTL-capSlack {
+	if limit > 0 && secret.Duration > limit-capSlack {
 		k.discard(ctx, client, secret.LeaseID)
-		k.Log.Warnw(ctx, "the lease that Vault made lasts longer than the host allows", "lease", secret.LeaseID, "lasts", secret.Duration, "cap", in.MaxTTL)
+		k.Log.Warnw(ctx, "the lease that Vault made lasts longer than the host allows", "lease", secret.LeaseID, "lasts", secret.Duration, "cap", limit)
 		return nil, status.Error(codes.DataLoss, "")
 	}
 
@@ -477,25 +482,29 @@ func (k *kubernetes) renew(ctx context.Context, op credential.LeaseOperation) (c
 	if err != nil || state.Token == "" {
 		return nil, status.Error(codes.FailedPrecondition, "") // The lease was not renewable when it was made: the host makes a new one.
 	}
-	increment, fits := within(op.MaxTTL)
+	sess, err := k.connect(ctx, k.profile, op.Input)
+	if err != nil {
+		return nil, err
+	}
+	client, limit := sess.client, sess.limit(op.MaxTTL)
+	increment, fits := within(limit)
 	if !fits {
+		if sess.shortens(op.MaxTTL) {
+			return nil, sess.signIn()
+		}
 		return nil, credential.ErrInvalidParameters
 	}
 	s := k.Settings()
-	client, err := k.Client(s)
-	if err != nil {
-		return nil, failure(ctx, nil, err)
-	}
 	secret, err := client.Renew(ctx, state.Lease, increment)
 	if err != nil {
 		k.Log.Warnw(ctx, "Vault did not renew a lease", "lease", state.Lease, "error", err.Error())
 		if badRequest(err) || notFound(err) {
 			return nil, status.Error(codes.FailedPrecondition, "") // It cannot be renewed (it is gone, or never could be): the host makes a new one.
 		}
-		return nil, failure(ctx, client, err)
+		return nil, sess.fail(ctx, err)
 	}
-	if secret.Duration <= 0 || (op.MaxTTL > 0 && secret.Duration > op.MaxTTL-capSlack) {
-		k.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", op.MaxTTL)
+	if secret.Duration <= 0 || (limit > 0 && secret.Duration > limit-capSlack) {
+		k.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", limit)
 		return nil, status.Error(codes.DataLoss, "")
 	}
 	if secret.LeaseID != "" {

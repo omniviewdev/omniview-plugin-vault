@@ -89,6 +89,8 @@ type Server struct {
 
 	mu            sync.Mutex
 	tokens        map[string][]string
+	lives         map[string]time.Duration
+	noDefault     map[string]bool
 	engines       map[string]*engine
 	aws           map[string]*awsEngine
 	awsIssued     []AWSIssued
@@ -107,7 +109,9 @@ func New(t testing.TB, now func() time.Time) *Server {
 	if now == nil {
 		now = time.Now
 	}
-	s := &Server{now: now, tokens: map[string][]string{}, engines: map[string]*engine{}, leases: map[string]*Lease{}}
+	s := &Server{
+		now: now, tokens: map[string][]string{}, lives: map[string]time.Duration{}, noDefault: map[string]bool{}, engines: map[string]*engine{}, leases: map[string]*Lease{},
+	}
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	s.http.Config.ErrorLog = log.New(io.Discard, "", 0) // A client that does not trust the certificate makes the server log each handshake.
 	s.http.StartTLS()
@@ -127,11 +131,31 @@ func (s *Server) URL() string { return s.http.URL }
 func (s *Server) CAFile() string { return s.caFile }
 
 // Token makes a token that the server accepts for the path prefixes (every path when there are none). A path is without the
-// /v1/ prefix: "kubernetes/creds", "sys/leases". The lookup of the token itself is always allowed.
+// /v1/ prefix: "kubernetes/creds", "sys/leases". The lookup of the token itself is always allowed, as Vault's default policy allows it.
 func (s *Server) Token(token string, allowed ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tokens[token] = allowed
+	delete(s.noDefault, token)
+}
+
+// TokenWithoutDefaultPolicy makes a token that the server accepts for the path prefixes only, as a token made with `-no-default-policy`
+// is: it may look itself up ("auth/token/lookup-self") only when a prefix says so, and is refused the lookup as it is refused any other
+// path that its policy does not allow, with "permission denied" and no word of the token being invalid. As Token's, a token that has no
+// prefix is one that may do everything.
+func (s *Server) TokenWithoutDefaultPolicy(token string, allowed ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokens[token] = allowed
+	s.noDefault[token] = true
+}
+
+// TokenLife says how long the token has left, as the lookup of the token answers: the token is one that the server accepts, and a token
+// that has no life set is one that does not end, as a root token does not.
+func (s *Server) TokenLife(token string, life time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lives[token] = life
 }
 
 // ForgetToken makes the server forget a token, as one that has expired is forgotten.
@@ -266,12 +290,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	allowed, known := s.tokens[token]
+	permitted := len(allowed) == 0 || slices.ContainsFunc(allowed, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
 	switch {
 	case !known:
 		respondErrors(w, http.StatusForbidden, "2 errors occurred:\n\t* permission denied\n\t* invalid token\n\n")
 		return
-	case path != "auth/token/lookup-self" && len(allowed) != 0 && !slices.ContainsFunc(allowed, func(prefix string) bool { return strings.HasPrefix(path, prefix) }):
+	case !permitted && (path != "auth/token/lookup-self" || s.noDefault[token]):
 		respondErrors(w, http.StatusForbidden, "1 error occurred:\n\t* permission denied\n\n")
+		return
+	}
+	if path == "auth/token/lookup-self" {
+		respond(w, http.StatusOK, map[string]any{"data": map[string]any{"id": "[redacted]", "policies": []string{"default"}, "ttl": int64(s.lives[token] / time.Second)}})
 		return
 	}
 	s.route(w, r, path, body)
@@ -301,9 +330,6 @@ func (s *Server) matchFailure(path string) (answer *failure, delay time.Duration
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body map[string]any) {
 	switch {
-	case path == "auth/token/lookup-self":
-		respond(w, http.StatusOK, map[string]any{"data": map[string]any{"id": "[redacted]", "policies": []string{"default"}}})
-		return
 	case path == "sys/leases/renew":
 		s.renew(w, body)
 		return

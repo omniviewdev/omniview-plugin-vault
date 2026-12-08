@@ -27,7 +27,7 @@ Vault ──(Kubernetes secrets engine)──▶ this plugin ──▶ Omniview 
 
 ### A policy for the plugin's token
 
-The plugin reads the roles and the engine's configuration, asks for credentials, and renews and revokes its own leases. It needs nothing else:
+The plugin reads the roles and the engine's configuration, asks for credentials, renews and revokes its own leases and, in the `standard` profile, looks up its own token to keep a lease within the token's life. It needs nothing else:
 
 ```hcl
 path "kubernetes/roles"       { capabilities = ["list"] }
@@ -37,9 +37,12 @@ path "kubernetes/creds/*"     { capabilities = ["create", "update"] }
 path "sys/leases/lookup"      { capabilities = ["update"] }
 path "sys/leases/renew"       { capabilities = ["update"] }
 path "sys/leases/revoke"      { capabilities = ["update"] }
+path "auth/token/lookup-self" { capabilities = ["read"] }
 ```
 
 Change `kubernetes` to the mount of your engine. (The same policy is in [`hack/kind/vault-policy.hcl`](hack/kind/vault-policy.hcl).)
+
+The last line is in Vault's default policy, so a token that has the default policy does not need it. A token made without it (`vault token create -no-default-policy`) does, in the `standard` profile: the plugin asks the token how long it has to live before it asks for a lease, because Vault revokes what a token made when the token ends and a lease must not outlast it. Without the line the plugin cannot ask, and asks for no lease: it tells Omniview that **access is required**, which is not a sign-in (the stored login is left as it is, and Omniview asks again after a wait). Add the line to the policy that the token has, which takes effect for the token at once, and the next attempt works; no other token is needed. The `basic` and `extended` profiles do not need the line.
 
 For AWS roles, the same policy needs the AWS engine's paths: `list` on `aws/roles`, `read` on `aws/roles/*`, and `create` and `update` on `aws/creds/*` and `aws/sts/*`.
 
@@ -83,12 +86,12 @@ How a request for a token is made:
 - **Audience.** The plugin says which cluster the token is good for, as an origin, so that Omniview can refuse to serve it to a connection that points at another: the address that you give for the mount (`kubernetes_audience`) or, failing that, the one that the engine reaches the cluster at, when other clients would reach it there too, and otherwise nothing. [Which cluster a token is for](#which-cluster-a-token-is-for-the-audience) has the rules.
 - **Revocation** (the extended profile, below). For a role that makes a service account, the plugin revokes the lease through `sys/leases/revoke` and waits for Vault to finish: the service account is gone and the cluster rejects the token when the call returns, and the plugin says that it was revoked. For a role that uses an *existing* service account (`service_account_name`), Vault has nothing to delete, and the token lives until it expires whatever is done to its lease: the plugin does not ask Vault, and says that it cannot tell, and not that it revoked the token. It says the same when the role could not be read, since nothing is then known of what a revocation would do.
 
-When Vault refuses, the plugin tells Omniview which kind of failure it is, and never what Vault said:
+When Vault refuses, the plugin tells Omniview which kind of failure it is, and never what Vault said. (It reads one thing of Vault's text: whether Vault calls the token invalid, which is the only way to tell a token that Vault does not know from a policy that refuses, as Vault answers 403 to both.)
 
 | What happened | Omniview is told | Omniview does |
 | --- | --- | --- |
-| No token, or Vault does not accept it | a sign-in is required | stops asking until you fix it and reset the recipe |
-| The token's policy does not allow the request | access is required | asks again after a wait |
+| No token, or Vault says that it does not know the token (it has expired, was revoked or never was made) | a sign-in is required | stops asking until you fix it and reset the recipe |
+| The token's policy does not allow the request (in the `standard` profile, that includes the lookup of the token itself: see [the policy](#a-policy-for-the-plugins-token)) | access is required | asks again after a wait |
 | The role, the mount or the lease is gone | not found | asks again after a wait |
 | Vault refuses the request as invalid (a namespace the role does not allow, a cap that is too short) | invalid parameters | stops asking |
 | Vault is down, sealed, slow or not trusted; the cluster cannot be reached by Vault | unavailable | asks again after a wait |
@@ -142,11 +145,13 @@ The Kubernetes and the AWS issuers of this profile take these parameters, which 
 
 The candidates are the mounts of the `mounts` and the `aws_mounts` settings: Vault is not asked for them, and no token is needed to see them. The role is a value that you give, as in Vault's own commands, so it is not listed; there is no `ttl` parameter, because the cap that Omniview sets on a lease is the limit, and the role's own default is what is asked for within it. The leases end of themselves: Omniview does not ask Vault to revoke one when it lets go of it, so the service account or the IAM user that Vault made lives until its lease ends (Vault's engine lease for an IAM user's key, the role's TTL for the rest).
 
-**The login to Vault (not read yet).** The profile also declares a credential type that this plugin owns, `vault.token/v1`: an `address` (the Vault server, which has to be one that a token may be sent to: `https`, or `http` on the loopback interface), a `token` (secret) and an optional `namespace`. It is the login to Vault that is to replace the token settings, with the address stored alongside the token so that no setting can send the token elsewhere. **Nothing reads it in this release:** the issuers sign in with the development token of the settings, and declare no input. A release that follows declares the login as an input of both issuers, which has the issuers sign in with the credential that Omniview gives for it, and the token settings go away. (An issuer that declares an input is served by a host only when it binds inputs, which is why that waits for the host.)
+**The login to Vault.** The profile also declares a credential type that this plugin owns, `vault.token/v1`: an `address` (the Vault server, which has to be one that a token may be sent to: `https`, or `http` on the loopback interface), a `token` (secret) and an optional `namespace`. Both issuers declare it as their one input, `vault`. Omniview reads the credential that the recipe names and gives the issuer a reference that works for one call, and works for no other plugin. The issuer reads the login through it, so the token itself reaches this plugin for the length of the call, and signs in with that token, at that address and in that namespace; it never signs in with the token or the address of the settings (`token_file`, `token_env` and `address` are for the `basic` and `extended` profiles). The plugin keeps neither the login nor a client made with it after the call, and never logs it (during the call the token is a string in the memory of the Vault client, which cannot be wiped before the memory is collected). The certificate authorities and the request timeout still come from the settings, because they are the machine's and not the login's.
+
+Vault revokes what a token made when the token ends, so the issuers ask for no lease that lasts longer than the token has left (the token's own lookup, `auth/token/lookup-self`; a token that does not end, as a root token does not, sets no limit), and a token with less left than the shortest lease that the engine can make (10 minutes for Kubernetes, 15 for AWS STS credentials) is a sign-in that a person has to make again. The token has to be allowed that lookup, which Vault's default policy allows: [a token made without the default policy needs it in its own policy](#a-policy-for-the-plugins-token). A failure of Vault is told to Omniview as one of that input, and which kind it is decides what a person does. A token that Vault says it does not know (it has expired, was revoked or never was made) is a **sign-in**: the credential that holds the login needs attention and has to be replaced. A token that Vault knows and whose policies refuse the request, the lookup of the token itself included, is **access** for a person to grant: the credential that holds the login is left as it is, and the recipes that use it ask again after a wait. A login that is not one (an address that a token may not be sent to) is refused as invalid material. The profile needs a host that gives an issuer its inputs: a host that does not lists these issuers as not served.
 
 ## What is not there yet
 
-- **A login to Vault that is not a token in a file.** Omniview cannot yet give one plugin's credential to another, so the plugin's own token comes from its settings, in every profile. The `standard` profile declares the type of the login, which nothing reads yet, and no input. That goes when it can.
+- **A login to Vault in the `basic` and `extended` profiles.** They sign in with the token of the settings, as they did, and declare no input: a host that does not give inputs refuses a plugin that declares one. Only the `standard` profile reads the login that a person stored.
 - **AWS credentials on today's host.** The host that is in development does not take the AWS credential type yet, so only the `standard` and `extended` profiles declare them. They are tested against a real Vault and an emulator of AWS (LocalStack), not against AWS itself or against a host that serves them. Nothing consumes them yet either: no plugin has a slot for the type.
 - **Observing a revocation.** The plugin revokes and Vault answers when it is done; it does not declare that it can observe the state of a lease afterwards.
 

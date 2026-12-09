@@ -64,26 +64,57 @@ func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 	k := &kubernetes{Deps: deps, profile: profile}
 	issuer := credential.Issuer{
 		ID: KubernetesID, Produces: credential.TypeBearer, Revocation: credential.TTLBound,
-		Requires: inputs(profile), Discover: k.discover, Issue: k.issue, Renew: k.renew,
+		Title: "Kubernetes service account", Category: credential.CategoryKubernetes, Icon: "key-round",
+		Description: "A short-lived Kubernetes service account token, made by a role of a Vault Kubernetes secrets engine.",
+		Requires:    inputs(profile), Discover: k.discover, Issue: k.issue, Renew: k.renew,
 	}
 	switch profile {
 	case Standard:
 		issuer.Parameters = []credential.Field{
-			{Name: ParamRole, Required: true, Format: "vault-role"},
-			{Name: ParamNamespace, Format: "kubernetes-namespace"},
-			{Name: ParamClusterRoleBinding, Format: "boolean"},
+			roleParameter("Kubernetes"), namespaceParameter(), clusterRoleBindingParameter(),
 		}
 	case Extended:
-		issuer.Parameters = []credential.Field{
-			{Name: ParamNamespace, Format: "kubernetes-namespace"},
-			{Name: ParamClusterRoleBinding, Format: "boolean"},
-			{Name: ParamTTL, Format: "duration"},
-		}
+		issuer.Parameters = []credential.Field{namespaceParameter(), clusterRoleBindingParameter(), ttlParameter()}
 		issuer.Revocation = credential.Explicit
 		issuer.Revoke = k.revoke
 	case Basic:
 	}
 	return issuer
+}
+
+// The presentation of the parameters, which the Kubernetes and AWS issuers share: what a person reads on the form that asks for them.
+
+// roleParameter is the role of a secrets engine, which engine names ("Kubernetes" or "AWS").
+func roleParameter(engine string) credential.Field {
+	return credential.Field{
+		Name: ParamRole, Required: true, Format: "vault-role", Label: "Role",
+		Help: "The role of the " + engine + " secrets engine to ask for credentials.", Placeholder: "my-role",
+	}
+}
+
+func ttlParameter() credential.Field {
+	return credential.Field{
+		Name: ParamTTL, Format: "duration", Label: "Lifetime", Placeholder: "30m",
+		Help: "How long the credentials last, such as 30m or 2h. Left empty, the role's own default.",
+	}
+}
+
+func namespaceParameter() credential.Field {
+	return credential.Field{
+		Name: ParamNamespace, Format: "kubernetes-namespace", Label: "Namespace", Placeholder: "default",
+		Help: "The Kubernetes namespace to make the service account in. Left empty, the role's own default.",
+	}
+}
+
+func clusterRoleBindingParameter() credential.Field {
+	return credential.Field{
+		Name: ParamClusterRoleBinding, Format: "boolean", Label: "Binding",
+		Help: "Where the service account is bound. The whole cluster only works for a role that binds a ClusterRole.",
+		Choices: []credential.Choice{
+			{Value: "false", Label: "In the namespace"},
+			{Value: "true", Label: "In the whole cluster"},
+		},
+	}
 }
 
 // discover lists the roles of the configured mounts as candidates; under the Standard profile it lists the mounts and does not ask

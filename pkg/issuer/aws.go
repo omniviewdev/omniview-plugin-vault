@@ -57,18 +57,30 @@ func AWS(deps Deps, profile Profile) credential.Issuer {
 	a := &aws{Deps: deps, profile: profile}
 	issuer := credential.Issuer{
 		ID: AWSID, Produces: credential.TypeAWSCredentials, Revocation: credential.Explicit,
-		Parameters: []credential.Field{
-			{Name: ParamTTL, Format: "duration"}, {Name: ParamRoleARN, Format: "aws-arn"}, {Name: ParamRoleSessionName, Format: "text"},
-		},
-		Requires: inputs(profile), Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
+		Title: "AWS credentials", Category: credential.CategoryCloud, Icon: "cloud",
+		Description: "AWS access keys or temporary credentials, made by a role of a Vault AWS secrets engine.",
+		Parameters:  []credential.Field{ttlParameter(), roleARNParameter(), roleSessionNameParameter()},
+		Requires:    inputs(profile), Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
 	}
 	if profile == Standard {
-		issuer.Parameters = []credential.Field{
-			{Name: ParamRole, Required: true, Format: "vault-role"}, {Name: ParamRoleARN, Format: "aws-arn"}, {Name: ParamRoleSessionName, Format: "text"},
-		}
+		issuer.Parameters = []credential.Field{roleParameter("AWS"), roleARNParameter(), roleSessionNameParameter()}
 		issuer.Revocation, issuer.Revoke = credential.TTLBound, nil
 	}
 	return issuer
+}
+
+func roleARNParameter() credential.Field {
+	return credential.Field{
+		Name: ParamRoleARN, Format: "aws-arn", Label: "Role ARN", Placeholder: "arn:aws:iam::123456789012:role/example",
+		Help: "The AWS role to assume, for a Vault role that allows several.",
+	}
+}
+
+func roleSessionNameParameter() credential.Field {
+	return credential.Field{
+		Name: ParamRoleSessionName, Format: "text", Label: "Session name", Placeholder: "omniview",
+		Help: "Names the session of an assumed role in the identity that AWS shows. Letters, digits and _+=,.@- only.",
+	}
 }
 
 // awsKey is a candidate key: the path that Vault serves the credentials of a role at, as the Kubernetes issuer's is.

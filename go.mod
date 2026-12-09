@@ -7,7 +7,7 @@ replace google.golang.org/grpc => github.com/omniviewdev/grpc-go v1.85.1-0.20261
 require (
 	github.com/hashicorp/go-cleanhttp v0.5.2
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/omniviewdev/plugin-sdk v0.33.0
+	github.com/omniviewdev/plugin-sdk v0.35.0
 	google.golang.org/grpc v1.85.0
 )
 

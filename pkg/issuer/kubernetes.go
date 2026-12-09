@@ -503,21 +503,20 @@ func (k *kubernetes) renew(ctx context.Context, op credential.LeaseOperation) (c
 		}
 		return nil, sess.fail(ctx, err)
 	}
-	if secret.Duration <= 0 || (limit > 0 && secret.Duration > limit-capSlack) {
-		k.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", limit)
-		return nil, status.Error(codes.DataLoss, "")
-	}
 	if secret.LeaseID != "" {
 		state.Lease = secret.LeaseID
 	}
-	expires := expiry(started, secret.Duration)
-	k.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", secret.Renewable)
+	expires, renewable, err := renewedLife(ctx, k.Log, k.Now, started, state.Lease, secret, increment, limit)
+	if err != nil {
+		return nil, err
+	}
+	k.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", renewable)
 	var audience credential.Claim
 	var hasAudience bool
 	if offered, ok := mountOf(state.Lease); ok {
 		audience, hasAudience = audienceOf(ctx, client, s, offered)
 	}
-	return lease(state.Token, &vault.Secret{LeaseID: state.Lease, Renewable: secret.Renewable}, expires, audience, hasAudience, state.Ends), nil
+	return lease(state.Token, &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires, audience, hasAudience, state.Ends), nil
 }
 
 // mountOf is the mount that a lease of a Kubernetes engine was made at: its ID is the path of the request, and the ID of a

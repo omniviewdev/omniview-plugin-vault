@@ -49,8 +49,10 @@ type Lease struct {
 	Namespace   string
 	ClusterWide bool
 	// Token is the service account token that the lease delivered.
-	Token     string
-	Expires   time.Time
+	Token   string
+	Expires time.Time
+	// Ends is the latest that the lease can be extended to (the engine's lease_max, a role's token_max_ttl), or zero when nothing limits it.
+	Ends      time.Time
 	Renewable bool
 	Renewals  int
 	Revoked   bool
@@ -81,6 +83,12 @@ type failure struct {
 	delay  time.Duration
 }
 
+type latency struct {
+	prefix  string
+	d       time.Duration
+	advance func(time.Duration)
+}
+
 // Server is the server. Make one with New; it stops when the test ends.
 type Server struct {
 	http   *httptest.Server
@@ -98,6 +106,7 @@ type Server struct {
 	order         []string
 	requests      []Request
 	failures      []*failure
+	latencies     []latency
 	renewable     bool
 	grantDuration time.Duration
 	sequence      int
@@ -225,6 +234,15 @@ func (s *Server) Delay(prefix string, d time.Duration) {
 	s.failures = append(s.failures, &failure{prefix: prefix, delay: d})
 }
 
+// Latency makes the time d pass, by calling advance (which moves the clock that the server and the client tell the time by), between the
+// moment that the server has worked out its answer to a request to the path (a prefix) and the moment that the client has it, as a
+// network and a busy client take.
+func (s *Server) Latency(prefix string, d time.Duration, advance func(time.Duration)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latencies = append(s.latencies, latency{prefix: prefix, d: d, advance: advance})
+}
+
 // Requests are the requests that the server received, oldest first.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -289,6 +307,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() {
+		for _, l := range s.latencies {
+			if strings.HasPrefix(path, l.prefix) {
+				l.advance(l.d)
+			}
+		}
+	}()
 	allowed, known := s.tokens[token]
 	permitted := len(allowed) == 0 || slices.ContainsFunc(allowed, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
 	switch {
@@ -455,6 +480,9 @@ func (s *Server) creds(w http.ResponseWriter, mount, name string, body map[strin
 		ID: fmt.Sprintf("%s/creds/%s/%s", mount, name, randomText(18)), Mount: mount, Role: name, Namespace: namespace, ClusterWide: clusterWide,
 		Token: "eyJ" + randomText(60) + "." + randomText(40) + "." + randomText(30), Expires: s.now().Add(ttl), Renewable: s.renewable,
 	}
+	if role.MaxTTL > 0 {
+		lease.Ends = s.now().Add(role.MaxTTL)
+	}
 	s.leases[lease.ID] = lease
 	s.order = append(s.order, lease.ID)
 	data := map[string]any{
@@ -474,6 +502,9 @@ func (s *Server) liveLease(body map[string]any) (*Lease, bool) {
 	return lease, ok && !lease.Revoked && lease.Expires.After(s.now())
 }
 
+// renew extends the lease as Vault does: by the increment, or by what the engine's default is when none is asked, and no further than the
+// lease's maximum. The renewal that is asked for more than is left is granted what is left (and says so in a warning), the lease is
+// whole seconds, and one that has less than a second left to its maximum is refused.
 func (s *Server) renew(w http.ResponseWriter, body map[string]any) {
 	lease, ok := s.liveLease(body)
 	switch {
@@ -486,9 +517,21 @@ func (s *Server) renew(w http.ResponseWriter, body map[string]any) {
 		if increment == 0 {
 			increment = time.Hour
 		}
+		var warnings []string
+		if !lease.Ends.IsZero() {
+			left := lease.Ends.Sub(s.now())
+			if left < time.Second {
+				respondErrors(w, http.StatusBadRequest, "past the max TTL, cannot renew")
+				return
+			}
+			if increment > left {
+				increment = left.Truncate(time.Second)
+				warnings = append(warnings, fmt.Sprintf("TTL of %q exceeded the effective max_ttl of %q; TTL value is capped accordingly", seconds(body["increment"]), increment))
+			}
+		}
 		lease.Expires = s.now().Add(increment)
 		lease.Renewals++
-		respond(w, http.StatusOK, map[string]any{"lease_id": lease.ID, "renewable": lease.Renewable, "lease_duration": int64(increment / time.Second)})
+		respond(w, http.StatusOK, map[string]any{"lease_id": lease.ID, "renewable": lease.Renewable, "lease_duration": int64(increment / time.Second), "warnings": warnings})
 	}
 }
 

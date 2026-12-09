@@ -446,16 +446,15 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 		}
 		return nil, sess.fail(ctx, err)
 	}
-	if secret.Duration <= 0 || (limit > 0 && secret.Duration > limit-capSlack) {
-		a.Log.Warnw(ctx, "the renewed lease lasts for a time that cannot be used", "lease", state.Lease, "lasts", secret.Duration, "cap", limit)
-		return nil, status.Error(codes.DataLoss, "")
-	}
 	if secret.LeaseID != "" {
 		state.Lease = secret.LeaseID
 	}
-	expires := expiry(started, secret.Duration)
-	a.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", secret.Renewable)
-	return awsLease(state.AccessKeyID, state.SecretAccessKey, state.SessionToken, &vault.Secret{LeaseID: state.Lease, Renewable: secret.Renewable}, expires), nil
+	expires, renewable, err := renewedLife(ctx, a.Log, a.Now, started, state.Lease, secret, increment, limit)
+	if err != nil {
+		return nil, err
+	}
+	a.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", renewable)
+	return awsLease(state.AccessKeyID, state.SecretAccessKey, state.SessionToken, &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires), nil
 }
 
 // revoke asks Vault to revoke the lease of an IAM user's access key, which deletes the user in AWS. STS credentials are given no state to

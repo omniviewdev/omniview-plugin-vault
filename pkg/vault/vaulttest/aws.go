@@ -31,6 +31,15 @@ type AWSIssued struct {
 type awsEngine struct {
 	roles    map[string]AWSRole
 	leaseTTL time.Duration
+	leaseMax time.Duration
+}
+
+// AWSLeaseMax limits how long the lease of an IAM user's access key can be extended, from the moment that it is made, as the real
+// engine's config/lease lease_max does; zero takes the limit away.
+func (s *Server) AWSLeaseMax(mount string, leaseMax time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.aws[mount].leaseMax = leaseMax
 }
 
 // MountAWS attaches an AWS secrets engine at the mount. The leases of the access keys of its IAM users last leaseTTL, which the real
@@ -117,16 +126,21 @@ func (s *Server) awsCredentials(w http.ResponseWriter, mount string, e *awsEngin
 	}
 	s.sequence++
 	if role.CredentialType == "iam_user" && kind == "creds" {
+		ttl := e.leaseTTL
 		lease := &Lease{
-			ID: fmt.Sprintf("%s/creds/%s/%s", mount, name, randomText(18)), Mount: mount, Role: name, Token: "AKIA" + randomText(16),
-			Expires: s.now().Add(e.leaseTTL), Renewable: true,
+			ID: fmt.Sprintf("%s/creds/%s/%s", mount, name, randomText(18)), Mount: mount, Role: name, Token: "AKIA" + randomText(16), Renewable: true,
 		}
+		if e.leaseMax > 0 {
+			lease.Ends = s.now().Add(e.leaseMax)
+			ttl = min(ttl, e.leaseMax)
+		}
+		lease.Expires = s.now().Add(ttl)
 		s.leases[lease.ID] = lease
 		s.order = append(s.order, lease.ID)
 		secretKey := randomText(40)
-		s.awsIssued = append(s.awsIssued, AWSIssued{Kind: kind, Role: name, AccessKey: lease.Token, SecretKey: secretKey, TTL: e.leaseTTL})
+		s.awsIssued = append(s.awsIssued, AWSIssued{Kind: kind, Role: name, AccessKey: lease.Token, SecretKey: secretKey, TTL: ttl})
 		respond(w, http.StatusOK, map[string]any{
-			"lease_id": lease.ID, "renewable": true, "lease_duration": int64(e.leaseTTL / time.Second),
+			"lease_id": lease.ID, "renewable": true, "lease_duration": int64(ttl / time.Second),
 			"data": map[string]any{"access_key": lease.Token, "secret_key": secretKey, "security_token": nil},
 		})
 		return

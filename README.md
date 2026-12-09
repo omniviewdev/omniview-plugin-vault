@@ -118,6 +118,8 @@ With the `standard` or the `extended` profile the plugin also offers Vault's AWS
 
 Parameters, all optional and for STS credentials only: `ttl`, `role_arn` (required when the role allows several roles to be assumed) and `role_session_name`. The credentials name no cluster, so they carry no target.
 
+**At the end of a lease's renewable life.** Vault renews a lease only up to its maximum (`lease_max` of the AWS engine's `config/lease`; a Kubernetes role's `token_max_ttl`). A renewal that reaches it is granted what is left, which is less than was asked: the plugin hands that to Omniview as it is, with the expiry that Vault granted, as a lease that cannot be renewed again, so that Omniview asks for a new key while the old one is still good. A renewal that leaves less than a second, or that Vault refuses (`past the max TTL, cannot renew`, `lease not found`), is failed as *failed precondition*, which Omniview does not take for good: it issues a new key without anyone being asked. Neither is answered as an invalid answer (*data loss*), which parks the recipe at *Needs attention*.
+
 ## Profiles: what the plugin declares to the host
 
 What a plugin declares is fixed when Omniview binds it, before its settings are read, and the plugin is not told what the host offers until after that, so the plugin chooses once, when it starts, from its environment (set it on the command that starts the host, as for the Kubernetes plugin's credential switch):

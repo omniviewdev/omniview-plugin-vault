@@ -1,15 +1,26 @@
 package issuer
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/omniviewdev/omniview-plugin-vault/pkg/vault"
 )
 
 const (
 	// capSlack is how far short of a cap the plugin keeps a lease. The SDK counts the cap from the moment that it received the
 	// request, which is before the plugin asks Vault, so a lease of exactly the cap would end after it.
 	capSlack = 250 * time.Millisecond
+
+	// minRenewedLife is the least life that a renewed lease has left when the plugin has Vault's answer. The host will not take a lease
+	// that has less than a second left when it receives it (minLeaseLife in its lease cache), and the SDK refuses one that has none as
+	// data loss, which the host takes for a refusal for good and parks the recipe at.
+	minRenewedLife = time.Second
 
 	// stateVersion is the layout of the state that the issuer keeps with a lease.
 	stateVersion = 1
@@ -84,4 +95,33 @@ func asked(wanted, limit time.Duration) (time.Duration, bool) {
 // start of the second that started is in.
 func expiry(started time.Time, duration time.Duration) time.Time {
 	return started.Add(duration).Truncate(time.Second)
+}
+
+// renewedLife is what a renewal of a lease comes to, given Vault's answer to the request to extend it by increment (zero when the host
+// set no cap). Vault grants no more than the lease's own maximum (lease_max of the AWS engine, token_max_ttl of a Kubernetes role), so
+// the renewal that reaches it is answered with the time that is left, which is less than was asked, and the next with nothing: the
+// lease has come to the end of its renewable life.
+//
+// That is not a failure of the lease, and it is not one for the host to be refused. The answer is told in the two ways that the host
+// reads (backend/pkg/plugin/credentialhost/lease_cache.go): a renewal that was capped is delivered with the expiry that Vault granted and
+// as a lease that cannot be renewed, so that the host asks for a new one (an Issue) while this one is still good; and a renewal that
+// leaves too little to deliver is failed as FailedPrecondition, which the host does not take for good (unlike data loss and invalid
+// parameters, which park the recipe): it asks again after a wait, and as a renewal has failed it issues.
+func renewedLife(ctx context.Context, log Logger, now func() time.Time, started time.Time, leaseID string, secret *vault.Secret, increment, limit time.Duration) (expires time.Time, renewable bool, err error) {
+	if limit > 0 && secret.Duration > limit-capSlack {
+		log.Warnw(ctx, "the renewed lease lasts longer than the host allows", "lease", leaseID, "lasts", secret.Duration, "cap", limit)
+		return time.Time{}, false, status.Error(codes.DataLoss, "")
+	}
+	expires = expiry(started, secret.Duration)
+	if left := expires.Sub(now()); secret.Duration <= 0 || left < minRenewedLife {
+		log.Warnw(ctx, "the lease has no renewable life left: it is at the maximum that Vault allows it; the host makes a new one",
+			"lease", leaseID, "lasts", secret.Duration, "left", left)
+		return time.Time{}, false, status.Error(codes.FailedPrecondition, "")
+	}
+	capped := increment > 0 && secret.Duration < increment
+	if capped {
+		log.Infow(ctx, "Vault granted less than was asked: the lease is at the maximum that it allows, so it is not renewed again and the host makes a new one",
+			"lease", leaseID, "asked", increment, "lasts", secret.Duration)
+	}
+	return expires, secret.Renewable && !capped, nil
 }

@@ -77,9 +77,10 @@ type rig struct {
 }
 
 // onlyWhatOmniviewOffers is the host that the development instance is today: it negotiates neither the target, the audience, the
-// parameters, the inputs of a revocation nor the AWS type.
+// parameters, the inputs of a revocation, the AWS type nor presentation.
 var onlyWhatOmniviewOffers = credentialtest.WithoutFeatures(
-	protocol.FeatureTarget, protocol.FeatureAudience, protocol.FeatureParameters, protocol.FeatureLeaseInputs, protocol.FeatureAWSCredentials)
+	protocol.FeatureTarget, protocol.FeatureAudience, protocol.FeatureParameters, protocol.FeatureLeaseInputs, protocol.FeatureAWSCredentials,
+	protocol.FeaturePresentation)
 
 func newRig(t *testing.T, profile issuer.Profile) *rig {
 	t.Helper()

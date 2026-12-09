@@ -30,11 +30,23 @@ func Types(profile Profile) []credential.Type {
 		return nil
 	}
 	return []credential.Type{{
-		ID: TokenType,
+		ID:          TokenType,
+		Title:       "Vault token",
+		Description: "A Vault server and a token that the plugin signs in to it with.",
+		Category:    credential.CategoryToken, Icon: "key-round",
 		Fields: []credential.Field{
-			{Name: FieldAddress, Required: true, Format: "url"},
-			{Name: FieldToken, Required: true, Secret: true, Format: "vault-token"},
-			{Name: FieldNamespace, Required: false, Format: "vault-namespace"},
+			{
+				Name: FieldAddress, Required: true, Format: "url", Label: "Address",
+				Help: "The URL of the Vault server. The token is sent only to it.", Placeholder: "https://vault.example.com:8200",
+			},
+			{
+				Name: FieldToken, Required: true, Secret: true, Format: "vault-token", Label: "Token",
+				Help: "A Vault token that is allowed to read the roles of the secrets engines.",
+			},
+			{
+				Name: FieldNamespace, Required: false, Format: "vault-namespace", Label: "Namespace",
+				Help: "The Vault Enterprise namespace to sign in to. Leave it empty for the root namespace.", Placeholder: "admin",
+			},
 		},
 		Validate: validateToken,
 	}}

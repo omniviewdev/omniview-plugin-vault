@@ -19,7 +19,10 @@ func inputs(profile Profile) []credential.Slot {
 	if profile != Standard {
 		return nil
 	}
-	return []credential.Slot{{Name: InputName, Accepts: []string{TokenType}}}
+	return []credential.Slot{{
+		Name: InputName, Accepts: []string{TokenType},
+		Title: "Vault login", Description: "The Vault server and token that the issuer signs in with.",
+	}}
 }
 
 // inputFunc is how an issuer reads the credential of an input: the Input of the request of an issue, or of a renewal. What it gives is

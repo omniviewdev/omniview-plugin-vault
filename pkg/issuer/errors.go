@@ -26,10 +26,17 @@ import (
 //	Vault refuses the request as invalid                  invalid parameters: refused for good, and the credential is parked
 //	an answer that is not what Vault says                 data loss: refused for good (for discovery, an answer that is invalid)
 //	Vault cannot be reached, is sealed or is overloaded   unavailable (or the deadline): the host asks again after a wait
+//	Vault could not end a lease (its secrets engine       unavailable: Vault keeps the lease, and the host asks again after a wait. Vault
+//	failed to delete what it made, or its storage         answers every failure of a revocation as an invalid request (HTTP 400), whatever
+//	failed)                                               failed, so a 400 here is not a request to refuse (see vault.RevokeError)
 //	a configuration that cannot be used                   failed precondition: the host asks again after a wait, and it works
 //	                                                      when a person has fixed the settings
 //
 // (backend/pkg/plugin/credential_issued.go of the host, issuerFailure and discoveryFailure, says what it makes of each class.)
+//
+// A revocation is told the same way (backend/pkg/plugin/credential_revoke.go of the host, classify, says what it makes of each class),
+// except that a lease that is not there is not a failure of it: Vault answers success for a lease that it does not know, and the
+// lease is revoked (see revoke).
 
 // failure is the error that the SDK takes of an operation that did not succeed. The client is used to tell a token that Vault
 // does not accept from one that it does when Vault refuses a request; it may be nil.
@@ -42,6 +49,7 @@ func failure(ctx context.Context, client *vault.Client, err error) error {
 	}
 	var (
 		refused   *vault.Error
+		revoking  *vault.RevokeError
 		transport *vault.TransportError
 		answer    *vault.AnswerError
 		bad       *vault.ConfigError
@@ -57,6 +65,8 @@ func failure(ctx context.Context, client *vault.Client, err error) error {
 		if transport.Timeout() {
 			return status.Error(codes.DeadlineExceeded, "")
 		}
+		return status.Error(codes.Unavailable, "")
+	case errors.As(err, &revoking):
 		return status.Error(codes.Unavailable, "")
 	case errors.As(err, &refused):
 		return refusal(ctx, client, refused)

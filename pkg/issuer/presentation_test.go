@@ -12,7 +12,7 @@ import (
 	"github.com/omniviewdev/omniview-plugin-vault/pkg/issuer"
 )
 
-var profiles = []issuer.Profile{issuer.Basic, issuer.Standard, issuer.Extended}
+var profiles = []issuer.Profile{issuer.Basic, issuer.Standard}
 
 // mountDeclarations mounts what the plugin declares under the profile on a scripted host with the options. Mount runs the SDK's
 // own validation of the declarations, presentation included, and fails the test on a refusal. Declaring needs no Vault: no callback runs.
@@ -29,11 +29,6 @@ func parametersOf(profile issuer.Profile) map[string][]string {
 		return map[string][]string{
 			issuer.KubernetesID: {"role", "namespace", "cluster_role_binding"},
 			issuer.AWSID:        {"role", "role_arn", "role_session_name"},
-		}
-	case issuer.Extended:
-		return map[string][]string{
-			issuer.KubernetesID: {"namespace", "cluster_role_binding", "ttl"},
-			issuer.AWSID:        {"ttl", "role_arn", "role_session_name"},
 		}
 	default:
 		return nil

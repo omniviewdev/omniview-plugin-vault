@@ -11,8 +11,8 @@ import (
 	"github.com/omniviewdev/omniview-plugin-vault/pkg/vault"
 )
 
-// A candidate of the Kubernetes issuer is a role of a Vault Kubernetes secrets engine, and its key is the path that Vault
-// serves the role's credentials at, which is what a person who knows Vault would write:
+// A candidate of the Kubernetes issuer under the Basic profile is a role of a Vault Kubernetes secrets engine, and its key is the
+// path that Vault serves the role's credentials at, which is what a person who knows Vault would write:
 //
 //	kubernetes/creds/view
 //
@@ -21,8 +21,7 @@ import (
 //
 //	kubernetes/creds/view?cluster_role_binding=true
 //
-// Under the Extended profile the same choice is the parameter of that name, and it overrides the key's. Under the Standard
-// profile the candidate is only the mount, and the role is a parameter too (see standardKey).
+// Under the Standard profile the candidate is only the mount, and the role and the choice of binding are parameters (see standardKey).
 const (
 	credsSegment = "/creds/"
 	// clusterWide is the only option that a key carries.

@@ -25,12 +25,13 @@ path "sys/leases/renew" {
   capabilities = ["update"]
 }
 
+# Revoking a lease is what the plugin does when Omniview stops using it (sys/leases/revoke, which waits for the secrets engine).
 path "sys/leases/revoke" {
   capabilities = ["update"]
 }
 
-# The standard profile asks the token how long it has to live, to keep a lease within it. Vault's default policy allows that; a token
-# made without the default policy (-no-default-policy) needs it here.
+# The plugin asks the token how long it has to live (to issue a lease and to renew one, not to revoke), to keep a lease within it. Vault's
+# default policy allows that; a token made without the default policy (-no-default-policy) needs it here.
 path "auth/token/lookup-self" {
   capabilities = ["read"]
 }

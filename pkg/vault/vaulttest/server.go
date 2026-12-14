@@ -219,6 +219,25 @@ func (s *Server) Fail(prefix string, status, times int, errs ...string) {
 	s.failures = append(s.failures, &failure{prefix: prefix, status: status, errors: errs, times: times})
 }
 
+// What Vault answers a synchronous revocation (sys/leases/revoke with sync) that its secrets engine could not carry out: HTTP 400, as it
+// does for a request that is invalid, whatever failed, and it keeps the lease. Make the server answer so with
+// Fail("sys/leases/revoke", 400, times, text). Both texts were recorded from Vault 1.21.1: with the AWS secrets engine attached to an
+// emulator that was stopped, and with the Kubernetes engine's address for its cluster made one that nothing listens at.
+const (
+	RevokeFailsAWS = "failed to revoke entry: resp: (*logical.Response)(nil) err: RequestError: send request failed\n" +
+		"caused by: Post \"http://127.0.0.1:14666/\": dial tcp 127.0.0.1:14666: connect: connection refused"
+	RevokeFailsKubernetes = "failed to revoke entry: resp: (*logical.Response)(nil) err: 1 error occurred:\n" +
+		"\t* failed to delete ServiceAccount 'default/v-token-view-1797252467-ewzvzccvof7guyqt8zykrpoz': Delete " +
+		"\"https://127.0.0.1:1/api/v1/namespaces/default/serviceaccounts/v-token-view-1797252467-ewzvzccvof7guyqt8zykrpoz\": " +
+		"dial tcp 127.0.0.1:1: connect: connection refused\n\n"
+)
+
+// RevokeFailsToRead is Vault's text for a revocation that failed because its storage could not give the entry of the lease, which names the
+// lease. Its format is the one in Vault's source (vault/expiration.go, loadEntryInternal); it was not recorded.
+func RevokeFailsToRead(leaseID string) string {
+	return "failed to read lease entry " + leaseID + ": context deadline exceeded"
+}
+
 // Answer makes the requests to the path (a prefix) get the status and this body as it is, the next times times, or every
 // time when times is zero: an answer that Vault gives and that has to be read, rather than an error.
 func (s *Server) Answer(prefix string, status, times int, raw string) {
@@ -270,6 +289,20 @@ func (s *Server) Leases() []Lease {
 		out = append(out, *s.leases[id])
 	}
 	return out
+}
+
+// Expire makes the server forget the lease, as Vault does when a lease ends of itself: it expired, and its engine deleted what it had made. It
+// says whether the server held it. A request to revoke a lease that is gone is answered with success, as Vault 1.21 answers it for a
+// lease that never was and for one that was revoked already.
+func (s *Server) Expire(leaseID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, held := s.leases[leaseID]; !held {
+		return false
+	}
+	delete(s.leases, leaseID)
+	s.order = slices.DeleteFunc(s.order, func(id string) bool { return id == leaseID })
+	return true
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {

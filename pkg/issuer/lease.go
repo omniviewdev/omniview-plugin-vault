@@ -2,6 +2,8 @@ package issuer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -22,30 +24,77 @@ const (
 	// data loss, which the host takes for a refusal for good and parks the recipe at.
 	minRenewedLife = time.Second
 
-	// stateVersion is the layout of the state that the issuer keeps with a lease.
-	stateVersion = 1
+	// stateVersion is the layout of the state that the issuer keeps with a lease. A state of another layout is not one that this plugin
+	// made: the second names the server that made the lease, which a revocation by the state needs.
+	stateVersion = 2
+	// handleVersion is the layout of the revocation handle, which is its own: see revocationHandle.
+	handleVersion = 1
+	// maxHandleBytes is the most that the SDK takes of a revocation handle.
+	maxHandleBytes = 512
 	// maxLeaseIDBytes bounds a lease ID that is accepted back: Vault's are a mount, a role and 24 characters.
 	maxLeaseIDBytes = 512
 )
 
-// leaseState is what the host keeps for the plugin with each lease, sealed, and gives back to renew or revoke it: the plugin
-// itself keeps nothing between calls.
+// leaseState is what renews a lease, which the issuer gives the host with the lease and the host gives back to Renew: the plugin itself keeps
+// nothing between calls. It holds the lease and where Vault made it, and, for a lease that can be renewed, the credential itself, which the
+// SDK wants back whole from a renewal. A host that negotiated the revocation handle (credential.revocation-handle.v1) keeps it in memory
+// only, and never in its durable record, and names a lease to Revoke by the handle and not by it. A host built before the handle keeps
+// it as it kept it, and gives it to Revoke too, which then reads the lease and the server from it.
+//
+// A credential that revoking its lease does not end has no state at all, for there is nothing to renew or to revoke it by: STS
+// credentials, which are good until AWS ends them, and the token of a service account that already existed, which is good until it
+// expires. The issuer states it unrevocable, and the host says that the revocation is unknown, which is the truth.
 type leaseState struct {
 	Version int `json:"v"`
 	// Lease is the lease in Vault, by which it is renewed and revoked.
 	Lease string `json:"lease"`
-	// Ends says whether revoking the lease in Vault ends the credential itself: the service account that Vault made is deleted, the IAM
-	// user that Vault made is deleted. It does not for the token of a service account that already existed, or for STS credentials,
-	// which are good until they expire whatever Vault does with their lease. It is false when the plugin could not tell, and a
-	// revocation then claims nothing.
-	Ends bool `json:"ends,omitempty"`
+	// Server and Namespace are where Vault made the lease (vault.Client.Server and Namespace). Vault answers a request to end a lease that it
+	// does not know as it answers one for a lease that is gone, with success, so a login for another server would be told that the lease
+	// was revoked when it was not: only a login for this server is used to renew or to revoke the lease (see madeBy).
+	Server    string `json:"server"`
+	Namespace string `json:"ns,omitempty"`
 	// Token is the material of the lease, kept only for a lease that can be renewed: renewing the lease in Vault extends it
 	// and does not make new material, and the SDK wants the whole credential back from a renewal.
 	Token string `json:"token,omitempty"`
-	// AccessKeyID, SecretAccessKey and SessionToken are the material of an AWS lease, kept under the same rule as Token.
+	// AccessKeyID and SecretAccessKey are the material of an AWS lease, kept under the same rule as Token. (STS credentials, which
+	// hold a session token too, have no state.)
 	AccessKeyID     string `json:"akid,omitempty"`
 	SecretAccessKey string `json:"sak,omitempty"`
-	SessionToken    string `json:"st,omitempty"`
+}
+
+// revocationHandle is how the plugin names a lease to the host so that the host can have it revoked (credential.revocation-handle.v1): the
+// ID of the lease in Vault and where Vault made it, as the SDK's documentation has it, and nothing more. The host keeps it in a durable
+// record, so that it can revoke after it restarted, and gives it back to Revoke and to nothing else. So it never holds what could serve
+// the credential again (the token or the key of the lease, whether or not the lease can be renewed) or the login that signs in to Vault,
+// and it is a value of its own and not the state or a slice of it. The SDK refuses a handle that contains a secret of the lease's own
+// material, which is the one mistake that it can see.
+type revocationHandle struct {
+	Version int `json:"v"`
+	// Lease is the lease in Vault, which sys/leases/revoke ends.
+	Lease string `json:"lease"`
+	// Server and Namespace are where Vault made the lease, as in leaseState: a login for another is not used to revoke it.
+	Server    string `json:"server"`
+	Namespace string `json:"ns,omitempty"`
+}
+
+// stateOf is the state of a lease that the client's server made, before the material of a lease that can be renewed is put in it.
+func stateOf(client *vault.Client, leaseID string) leaseState {
+	return leaseState{Lease: leaseID, Server: client.Server(), Namespace: client.Namespace()}
+}
+
+// handle is the revocation handle of the lease that the state is of: its ID and its server, and none of the material.
+func (s leaseState) handle() revocationHandle {
+	return revocationHandle{Lease: s.Lease, Server: s.Server, Namespace: s.Namespace}
+}
+
+// madeBy says whether the client is for the server, and the namespace, where Vault made the lease.
+func (s leaseState) madeBy(client *vault.Client) bool {
+	return s.Server == client.Server() && s.Namespace == client.Namespace()
+}
+
+// madeBy says whether the client is for the server, and the namespace, where Vault made the lease.
+func (h revocationHandle) madeBy(client *vault.Client) bool {
+	return h.Server == client.Server() && h.Namespace == client.Namespace()
 }
 
 // encode is the state as the host keeps it. It holds a token, when the lease is renewable, and so it is never logged.
@@ -55,14 +104,50 @@ func (s leaseState) encode() []byte {
 	return encoded
 }
 
-var errState = errors.New("issuer: the state of the lease is not one that this plugin made")
+// encode is the handle as the host keeps it.
+func (h revocationHandle) encode() []byte {
+	h.Version = handleVersion
+	encoded, _ := json.Marshal(h) // Strings and a number: it cannot fail.
+	return encoded
+}
+
+// fits says whether the SDK takes the handle. It holds the lease ID (a mount and a role, which a person names), the server and the
+// namespace, so that it can be longer than the limit where the names are very long: a lease that cannot be named to the host cannot be
+// revoked by it, and the issuer ends the lease and refuses, and does not hand over a lease that nothing will end.
+func (h revocationHandle) fits() bool { return len(h.encode()) <= maxHandleBytes }
+
+var (
+	errState  = errors.New("issuer: the state of the lease is not one that this plugin made")
+	errHandle = errors.New("issuer: the revocation handle is not one that this plugin made")
+)
 
 func decodeState(encoded []byte) (leaseState, error) {
 	var s leaseState
-	if err := json.Unmarshal(encoded, &s); err != nil || s.Version != stateVersion || s.Lease == "" || len(s.Lease) > maxLeaseIDBytes {
+	if err := json.Unmarshal(encoded, &s); err != nil || s.Version != stateVersion || !namesLease(s.Lease, s.Server) {
 		return leaseState{}, errState
 	}
 	return s, nil
+}
+
+func decodeHandle(encoded []byte) (revocationHandle, error) {
+	var h revocationHandle
+	if err := json.Unmarshal(encoded, &h); err != nil || h.Version != handleVersion || !namesLease(h.Lease, h.Server) {
+		return revocationHandle{}, errHandle
+	}
+	return h, nil
+}
+
+// namesLease says whether a lease ID and a server are ones that a state or a handle can hold.
+func namesLease(leaseID, server string) bool {
+	return leaseID != "" && len(leaseID) <= maxLeaseIDBytes && server != ""
+}
+
+// leaseRef is how a lease is named in the log: a short digest of its ID, and never the ID. The ID is a secret of the lease, as the token
+// is: whoever holds it and a token that may revoke or renew leases can end the lease or extend it. The digest tells one lease from
+// another in the log.
+func leaseRef(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:6])
 }
 
 // within is how long a lease may be asked to last when the host will not take one that lasts longer than limit, which is
@@ -109,19 +194,19 @@ func expiry(started time.Time, duration time.Duration) time.Time {
 // parameters, which park the recipe): it asks again after a wait, and as a renewal has failed it issues.
 func renewedLife(ctx context.Context, log Logger, now func() time.Time, started time.Time, leaseID string, secret *vault.Secret, increment, limit time.Duration) (expires time.Time, renewable bool, err error) {
 	if limit > 0 && secret.Duration > limit-capSlack {
-		log.Warnw(ctx, "the renewed lease lasts longer than the host allows", "lease", leaseID, "lasts", secret.Duration, "cap", limit)
+		log.Warnw(ctx, "the renewed lease lasts longer than the host allows", "lease", leaseRef(leaseID), "lasts", secret.Duration, "cap", limit)
 		return time.Time{}, false, status.Error(codes.DataLoss, "")
 	}
 	expires = expiry(started, secret.Duration)
 	if left := expires.Sub(now()); secret.Duration <= 0 || left < minRenewedLife {
 		log.Warnw(ctx, "the lease has no renewable life left: it is at the maximum that Vault allows it; the host makes a new one",
-			"lease", leaseID, "lasts", secret.Duration, "left", left)
+			"lease", leaseRef(leaseID), "lasts", secret.Duration, "left", left)
 		return time.Time{}, false, status.Error(codes.FailedPrecondition, "")
 	}
 	capped := increment > 0 && secret.Duration < increment
 	if capped {
 		log.Infow(ctx, "Vault granted less than was asked: the lease is at the maximum that it allows, so it is not renewed again and the host makes a new one",
-			"lease", leaseID, "asked", increment, "lasts", secret.Duration)
+			"lease", leaseRef(leaseID), "asked", increment, "lasts", secret.Duration)
 	}
 	return expires, secret.Renewable && !capped, nil
 }

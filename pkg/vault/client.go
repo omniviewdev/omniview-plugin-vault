@@ -58,8 +58,10 @@ type Config struct {
 
 // Client makes requests to one Vault server with one token. It is safe for concurrent use.
 type Client struct {
-	api     *api.Client
-	timeout time.Duration
+	api       *api.Client
+	timeout   time.Duration
+	server    string
+	namespace string
 }
 
 // New makes a client for the server, which will send the token with each request. An empty token sends none (and the
@@ -109,11 +111,49 @@ func New(cfg Config, token string) (*Client, error) {
 	} else {
 		client.ClearNamespace()
 	}
-	return &Client{api: client, timeout: timeout}, nil
+	server, err := CanonicalAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{api: client, timeout: timeout, server: server, namespace: strings.Trim(cfg.Namespace, "/")}, nil
 }
 
 // Address is the server the client is for, as it was configured.
 func (c *Client) Address() string { return c.api.Address() }
+
+// Server is the server the client is for, as CanonicalAddress writes it: what two clients of one server have in common, whichever way
+// each was given the address.
+func (c *Client) Server() string { return c.server }
+
+// Namespace is the Vault namespace that the client works in, without the slashes around it, or empty for the root namespace. What a
+// client makes is made in its namespace, so it is kept with the server (Server) as the place where a lease was made.
+func (c *Client) Namespace() string { return c.namespace }
+
+// CanonicalAddress is the address of a server in the one form that its spellings share: the scheme and the host in lower case, no
+// port when it is the scheme's own (443 for https, 80 for http) and no slash at the end. It refuses what New refuses. A lease that a
+// server made is that server's to end, so what is kept of it is where it was made, and a login is for that server only when its
+// address comes to the same.
+func CanonicalAddress(raw string) (string, error) {
+	address, err := checkedAddress(raw)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(address)
+	if err != nil {
+		return "", &ConfigError{Reason: "the Vault address must be a URL of the form https://host:port"} // It was parsed a moment ago.
+	}
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return u.Scheme + "://" + net.JoinHostPort(host, port), nil
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]" // An IPv6 address.
+	}
+	return u.Scheme + "://" + host, nil
+}
 
 func checkedAddress(raw string) (string, error) {
 	u, err := url.Parse(raw)
@@ -227,19 +267,26 @@ func (c *Client) List(ctx context.Context, path string) ([]string, error) {
 }
 
 // Renew asks for the lease to be extended by about increment. Vault grants no more than the lease's own limit. A lease that
-// cannot be renewed is an *Error with status 400.
+// cannot be renewed is an *Error with status 400. The lease's ID is not in the text of the error (see withoutLease).
 func (c *Client) Renew(ctx context.Context, leaseID string, increment time.Duration) (*Secret, error) {
 	request := map[string]any{"lease_id": leaseID}
 	if increment > 0 {
 		request["increment"] = int64(increment / time.Second)
 	}
-	return c.do(ctx, http.MethodPut, "sys/leases/renew", nil, request)
+	secret, err := c.do(ctx, http.MethodPut, "sys/leases/renew", nil, request)
+	return secret, withoutLease(err, leaseID)
 }
 
 // Revoke revokes the lease and returns when Vault has finished: the secret engine has deleted what it made. Revoking a lease
-// that is gone is not an error, as Vault answers it.
+// that is gone is not an error, as Vault answers it. A revocation that Vault could not carry out is a *RevokeError. The lease's ID
+// is not in the text of an error (see withoutLease).
 func (c *Client) Revoke(ctx context.Context, leaseID string) error {
 	_, err := c.do(ctx, http.MethodPut, "sys/leases/revoke", nil, map[string]any{"lease_id": leaseID, "sync": true})
+	err = withoutLease(err, leaseID)
+	var refused *Error
+	if errors.As(err, &refused) && refused.Status == http.StatusBadRequest {
+		return &RevokeError{cause: refused}
+	}
 	return err
 }
 
@@ -358,6 +405,19 @@ func briefly(messages []string) []string {
 	return kept
 }
 
+// withoutLease takes the ID of the lease out of the text of Vault's failure. The ID is a secret of the lease, as its token is, and Vault
+// names it in some of its failures (it cannot read the lease's entry from its storage: "failed to read lease entry <id>"), which the
+// plugin logs.
+func withoutLease(err error, leaseID string) error {
+	var refused *Error
+	if leaseID != "" && errors.As(err, &refused) {
+		for i, message := range refused.Messages {
+			refused.Messages[i] = strings.ReplaceAll(message, leaseID, "[lease]")
+		}
+	}
+	return err
+}
+
 // Error is Vault's refusal or failure to do what was asked: the status of its answer and the errors that it gave.
 type Error struct {
 	// Status is the HTTP status code.
@@ -391,6 +451,19 @@ func (e *Error) UnknownToken() bool {
 	}
 	return false
 }
+
+// RevokeError is Vault saying that it could not revoke a lease. Vault's handler of a synchronous revocation answers every failure of it
+// with the status of an invalid request (HTTP 400), whatever failed: that its secrets engine could not delete what it made (the cloud or
+// the cluster cannot be reached or refuses, or what the engine made is no longer there, which the AWS engine does not take for done), or
+// that its own storage failed. Its text says which. The request is never what Vault refuses, since the lease ID is one that Vault gave and
+// Vault answers success for a lease that it does not know. So the status says nothing of whose fault the failure is, the lease is still
+// Vault's to end (Vault keeps it), and revoking it again works once what failed has been put right.
+type RevokeError struct{ cause *Error }
+
+func (e *RevokeError) Error() string { return e.cause.Error() }
+
+// Unwrap gives Vault's answer.
+func (e *RevokeError) Unwrap() error { return e.cause }
 
 // TransportError is a request that did not get an answer: the server cannot be reached or did not answer in time, or its
 // certificate is not trusted.

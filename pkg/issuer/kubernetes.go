@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -24,22 +23,18 @@ import (
 // KubernetesID is the ID of the issuer of Kubernetes service account tokens.
 const KubernetesID = "kubernetes"
 
-// The parameters of the Kubernetes issuer under the Standard and Extended profiles, which are the values that Vault's Kubernetes
-// secrets engine takes of a request for credentials (and, under Standard, the role to ask them of).
+// The parameters of the Kubernetes issuer under the Standard profile, which are the values that Vault's Kubernetes secrets engine takes
+// of a request for credentials, and the role to ask them of.
 const (
 	// ParamRole is the role of the secrets engine to ask for credentials of. Only the Standard profile has it: a candidate is
-	// there a mount, and the role is a value that the person gives, as it is in Vault's own commands. The Basic and Extended
-	// profiles offer the roles that Vault lists instead.
+	// there a mount, and the role is a value that the person gives, as it is in Vault's own commands. The Basic profile offers the
+	// roles that Vault lists instead.
 	ParamRole = "role"
 	// ParamNamespace is the namespace of the cluster to make the service account in.
 	ParamNamespace = "namespace"
 	// ParamClusterRoleBinding is "true" to bind the service account in the whole cluster and "false" to bind it in the
 	// namespace. Vault allows it only for a role that binds a ClusterRole.
 	ParamClusterRoleBinding = "cluster_role_binding"
-	// ParamTTL is how long the token should last, as a duration (30m, 2h) or a number of seconds. It is kept within the
-	// longest lease that the host allows. The Standard profile has none: the cap of the host is the limit, and the role's own
-	// default the wish.
-	ParamTTL = "ttl"
 )
 
 const (
@@ -59,7 +54,8 @@ type kubernetes struct {
 }
 
 // Kubernetes is the issuer of Kubernetes service account tokens (core.bearer/v1) from the roles of Vault's Kubernetes secrets
-// engine. What it declares depends on the profile.
+// engine. What it declares depends on the profile: the Standard profile's revokes (Deps.revoke), and the Basic profile's leases end of
+// themselves.
 func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 	k := &kubernetes{Deps: deps, profile: profile}
 	issuer := credential.Issuer{
@@ -68,16 +64,11 @@ func Kubernetes(deps Deps, profile Profile) credential.Issuer {
 		Description: "A short-lived Kubernetes service account token, made by a role of a Vault Kubernetes secrets engine.",
 		Requires:    inputs(profile), Discover: k.discover, Issue: k.issue, Renew: k.renew,
 	}
-	switch profile {
-	case Standard:
+	if profile == Standard {
 		issuer.Parameters = []credential.Field{
 			roleParameter("Kubernetes"), namespaceParameter(), clusterRoleBindingParameter(),
 		}
-	case Extended:
-		issuer.Parameters = []credential.Field{namespaceParameter(), clusterRoleBindingParameter(), ttlParameter()}
-		issuer.Revocation = credential.Explicit
-		issuer.Revoke = k.revoke
-	case Basic:
+		issuer.Revocation, issuer.Revoke = credential.Explicit, deps.revoke
 	}
 	return issuer
 }
@@ -89,13 +80,6 @@ func roleParameter(engine string) credential.Field {
 	return credential.Field{
 		Name: ParamRole, Required: true, Format: "vault-role", Label: "Role",
 		Help: "The role of the " + engine + " secrets engine to ask for credentials.", Placeholder: "my-role",
-	}
-}
-
-func ttlParameter() credential.Field {
-	return credential.Field{
-		Name: ParamTTL, Format: "duration", Label: "Lifetime", Placeholder: "30m",
-		Help: "How long the credentials last, such as 30m or 2h. Left empty, the role's own default.",
 	}
 }
 
@@ -181,7 +165,7 @@ func (k *kubernetes) mounts(ctx context.Context, s config.Settings) []credential
 }
 
 // requested is the role that a request is for: under the Standard profile the candidate is the mount and the role is the
-// parameter of that name, and under the others the candidate is the path of the role. A request for what this issuer did not
+// parameter of that name, and under the Basic profile the candidate is the path of the role. A request for what this issuer did not
 // offer is not found.
 func (k *kubernetes) requested(in credential.IssueRequest) (key, error) {
 	if k.profile == Standard {
@@ -298,7 +282,6 @@ func text(raw string, limit int) string {
 type options struct {
 	namespace          string
 	clusterRoleBinding bool
-	ttl                time.Duration
 }
 
 // optionsOf reads the options of a request: the key's, and the parameters, which override them. A parameter that is not a
@@ -321,29 +304,7 @@ func optionsOf(offered key, parameters map[string]string) (options, error) {
 			return options{}, credential.ErrInvalidParameters
 		}
 	}
-	if value, ok := parameters[ParamTTL]; ok {
-		ttl, err := duration(value)
-		if err != nil {
-			return options{}, credential.ErrInvalidParameters
-		}
-		o.ttl = ttl
-	}
 	return o, nil
-}
-
-// duration reads a time such as 30m or 2h, or a number of seconds, and refuses one that is not positive.
-func duration(value string) (time.Duration, error) {
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds <= 0 || seconds > int64(24*365*time.Hour/time.Second) {
-			return 0, fmt.Errorf("duration out of range")
-		}
-		return time.Duration(seconds) * time.Second, nil
-	}
-	d, err := time.ParseDuration(value)
-	if err != nil || d <= 0 || d > 24*365*time.Hour {
-		return 0, fmt.Errorf("duration out of range")
-	}
-	return d, nil
 }
 
 func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (credential.IssueResult, error) {
@@ -374,8 +335,8 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 		return nil, credential.ErrInvalidParameters
 	}
 	namespace := namespaceFor(opts, r, s)
-	wanted := opts.ttl
-	if wanted == 0 && r != nil {
+	var wanted time.Duration
+	if r != nil {
 		wanted = r.defaultTTL
 	}
 	ttl, fits := asked(wanted, limit)
@@ -409,7 +370,7 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 	}
 	if limit > 0 && secret.Duration > limit-capSlack {
 		k.discard(ctx, client, secret.LeaseID)
-		k.Log.Warnw(ctx, "the lease that Vault made lasts longer than the host allows", "lease", secret.LeaseID, "lasts", secret.Duration, "cap", limit)
+		k.Log.Warnw(ctx, "the lease that Vault made lasts longer than the host allows", "lease", leaseRef(secret.LeaseID), "lasts", secret.Duration, "cap", limit)
 		return nil, status.Error(codes.DataLoss, "")
 	}
 
@@ -418,24 +379,43 @@ func (k *kubernetes) issue(ctx context.Context, in credential.IssueRequest) (cre
 	accountNamespace, _ := secret.Data["service_account_namespace"].(string)
 	// Revoking the lease in Vault ends the token only where Vault made the service account that the token is for: it deletes it. A
 	// role for an existing service account leaves Vault nothing to delete, and the token is good until it expires. And when the role
-	// could not be read, which of the two it is cannot be told, so nothing is claimed.
+	// could not be read, which of the two it is cannot be told, so nothing is claimed: the lease is stated unrevocable, with no state to
+	// renew it by either, and the host says that the revocation is unknown.
 	ends := r != nil && r.serviceAccount == ""
-	k.Log.Infow(ctx, "issued a Kubernetes service account token", "lease", secret.LeaseID, "mount", offered.Mount, "role", offered.Role,
+	state := stateOf(client, secret.LeaseID)
+	if k.profile == Standard && ends && !state.handle().fits() {
+		k.discard(ctx, client, secret.LeaseID)
+		k.Log.Warnw(ctx, "the mount, the role, the server and the namespace are too long to name the lease to the host in a revocation handle", "mount", offered.Mount, "role", offered.Role)
+		return nil, credential.ErrInvalidParameters
+	}
+	k.Log.Infow(ctx, "issued a Kubernetes service account token", "lease", leaseRef(secret.LeaseID), "mount", offered.Mount, "role", offered.Role,
 		"serviceAccount", account, "namespace", accountNamespace, "clusterWide", opts.clusterRoleBinding, "expires", expires, "renewable", secret.Renewable,
 		"revocationEndsToken", ends)
-	return lease(token, secret, expires, audience, hasAudience, ends), nil
+	return k.lease(token, secret, expires, state, ends, audience, hasAudience), nil
 }
 
-// lease is the credential that the host is given for a lease that Vault made. ends says whether revoking the lease in Vault ends the
-// credential (see leaseState.Ends).
-func lease(token string, secret *vault.Secret, expires time.Time, audience credential.Claim, hasAudience, ends bool) credential.IssuedLease {
-	state := leaseState{Lease: secret.LeaseID, Ends: ends}
-	if secret.Renewable {
-		state.Token = token // Renewing extends the lease; the credential that it delivers is the same.
-	}
+// lease is the credential that the host is given for a lease that Vault made, with the state to renew it by and, where the issuer
+// declares revocation, how the lease is revoked: the revocation handle, or the statement that it is unrevocable. ends says whether
+// revoking the lease in Vault ends the credential. Where it does not, there is nothing to revoke the credential by, and nothing to renew
+// it by either: it is given with no state and no handle, as a credential that cannot be renewed and that is unrevocable, which the host
+// replaces before it ends.
+func (k *kubernetes) lease(token string, secret *vault.Secret, expires time.Time, state leaseState, ends bool, audience credential.Claim, hasAudience bool) credential.IssuedLease {
 	issued := credential.Issued(credential.Bearer([]byte(token)), credential.Until(expires))
-	issued.Renewable = secret.Renewable
-	issued.IssuerPrivateState = state.encode()
+	if ends {
+		state.Token = ""
+		if secret.Renewable {
+			state.Token = token // Renewing extends the lease; the credential that it delivers is the same.
+		}
+		issued.Renewable = secret.Renewable
+		issued.IssuerPrivateState = state.encode()
+	}
+	if k.profile == Standard {
+		if ends {
+			issued.RevocationHandle = state.handle().encode() // The lease and its server: not the token that the state may hold.
+		} else {
+			issued.Unrevocable = true
+		}
+	}
 	if hasAudience {
 		issued.Target = []credential.Claim{audience}
 	}
@@ -501,7 +481,7 @@ func (k *kubernetes) discard(ctx context.Context, client *vault.Client, leaseID 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
 	defer cancel()
 	if err := client.Revoke(ctx, leaseID); err != nil {
-		k.Log.Warnw(ctx, "a lease that was not delivered could not be revoked; it ends when it expires", "lease", leaseID, "error", err.Error())
+		k.Log.Warnw(ctx, "a lease that was not delivered could not be revoked; it ends when it expires", "lease", leaseRef(leaseID), "error", err.Error())
 	}
 }
 
@@ -517,6 +497,12 @@ func (k *kubernetes) renew(ctx context.Context, op credential.LeaseOperation) (c
 	if err != nil {
 		return nil, err
 	}
+	if !state.madeBy(sess.client) {
+		// The login is for another Vault than the one that made the lease, which is not Vault's to renew there, and its ID is not sent
+		// to a server that did not make it: the host makes a new one.
+		k.Log.Warnw(ctx, "the login is for another Vault than the one that made the lease: the lease is not renewed", "lease", leaseRef(state.Lease))
+		return nil, status.Error(codes.FailedPrecondition, "")
+	}
 	client, limit := sess.client, sess.limit(op.MaxTTL)
 	increment, fits := within(limit)
 	if !fits {
@@ -528,7 +514,7 @@ func (k *kubernetes) renew(ctx context.Context, op credential.LeaseOperation) (c
 	s := k.Settings()
 	secret, err := client.Renew(ctx, state.Lease, increment)
 	if err != nil {
-		k.Log.Warnw(ctx, "Vault did not renew a lease", "lease", state.Lease, "error", err.Error())
+		k.Log.Warnw(ctx, "Vault did not renew a lease", "lease", leaseRef(state.Lease), "error", err.Error())
 		if badRequest(err) || notFound(err) {
 			return nil, status.Error(codes.FailedPrecondition, "") // It cannot be renewed (it is gone, or never could be): the host makes a new one.
 		}
@@ -541,13 +527,13 @@ func (k *kubernetes) renew(ctx context.Context, op credential.LeaseOperation) (c
 	if err != nil {
 		return nil, err
 	}
-	k.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", renewable)
+	k.Log.Infow(ctx, "renewed a lease", "lease", leaseRef(state.Lease), "expires", expires, "renewable", renewable)
 	var audience credential.Claim
 	var hasAudience bool
 	if offered, ok := mountOf(state.Lease); ok {
 		audience, hasAudience = audienceOf(ctx, client, s, offered)
 	}
-	return lease(state.Token, &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires, audience, hasAudience, state.Ends), nil
+	return k.lease(state.Token, &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires, state, true, audience, hasAudience), nil
 }
 
 // mountOf is the mount that a lease of a Kubernetes engine was made at: its ID is the path of the request, and the ID of a
@@ -559,29 +545,4 @@ func mountOf(leaseID string) (string, bool) {
 	}
 	mount := leaseID[:at]
 	return mount, vault.ValidMount(mount)
-}
-
-// revoke asks Vault to revoke the lease. Where Vault made the service account that the token is for, that deletes the account (and its
-// bindings), so that the token is no longer accepted by the cluster: Vault answers when it has done it, and answers the same for a lease
-// that is gone. Where it did not (a role for an existing service account), the token is good until it expires whatever Vault does with
-// the lease: Vault is not asked, and the issuer says that it cannot tell, and not that the token was revoked.
-func (k *kubernetes) revoke(ctx context.Context, op credential.LeaseOperation) (credential.Observation, error) {
-	state, err := decodeState(op.IssuerPrivateState)
-	if err != nil {
-		return credential.Observation{}, status.Error(codes.FailedPrecondition, "")
-	}
-	if !state.Ends {
-		k.Log.Infow(ctx, "a lease is not revoked: its token stays valid until it expires", "lease", state.Lease)
-		return credential.Observation{Outcome: credential.ObservationUnknown, ObservedAt: k.Now()}, nil
-	}
-	client, err := k.Client(k.Settings())
-	if err != nil {
-		return credential.Observation{}, failure(ctx, nil, err)
-	}
-	if err = client.Revoke(ctx, state.Lease); err != nil {
-		k.Log.Warnw(ctx, "Vault did not revoke a lease", "lease", state.Lease, "error", err.Error())
-		return credential.Observation{}, failure(ctx, client, err)
-	}
-	k.Log.Infow(ctx, "revoked a lease", "lease", state.Lease)
-	return credential.Observation{Outcome: credential.ObservationRevoked, ObservedAt: k.Now()}, nil
 }

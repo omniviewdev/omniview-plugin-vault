@@ -51,8 +51,8 @@ func TestIntegrationStandardKubernetesTokensAreTheOnesTheClusterAcceptsForTheRol
 	if audience := r.h.Audience(result); len(audience) != 1 || audience[0] != origin(t, r.env.host) {
 		t.Errorf("the audience the issuer attests is %v, the cluster is %s", audience, r.env.host)
 	}
-	if lease.Revocation != credential.TTLBound || lease.Renewable {
-		t.Errorf("the lease ends of itself, and is not renewable: %+v", lease)
+	if lease.Revocation != credential.Explicit || lease.Renewable {
+		t.Errorf("the lease is revoked by the issuer, and is not renewable: %+v", lease)
 	}
 
 	// The real cluster accepts the token as the service account that Vault made, with what the role `view` allows in the namespace.
@@ -109,8 +109,27 @@ func TestIntegrationStandardRefusalsReachTheHostAsTheirClasses(t *testing.T) {
 	if got := seen(issue("edit", "namespace", "kube-system")); got != "refused for good" {
 		t.Errorf("a namespace that the role does not allow: %q", got)
 	}
+	// What Vault answers with a failure of its own, though the cause is the request: a namespace that is not in the cluster. It is
+	// asked again after a wait, and nothing is made.
+	if got := seen(issue("view", "namespace", "no-such-namespace")); got != "unavailable" {
+		t.Errorf("a namespace that does not exist: %q", got)
+	}
+	// A role that has gone.
+	if _, err := r.admin.Logical().WriteWithContext(ctx, r.env.mount+"/roles/short-lived", map[string]any{"allowed_kubernetes_namespaces": "*", "kubernetes_role_name": "view", "kubernetes_role_type": "ClusterRole"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := issue("short-lived"); got != nil {
+		t.Fatalf("the role that is about to be deleted: %v", got)
+	}
+	if _, err := r.admin.Logical().DeleteWithContext(ctx, r.env.mount+"/roles/short-lived"); err != nil {
+		t.Fatal(err)
+	}
+	if got := seen(issue("short-lived")); got != "not configured" {
+		t.Errorf("a role that was deleted: %q", got)
+	}
 	// The token of the login that the plugin signs in with: a policy that allows nothing of this, and a token that this Vault does not know.
 	// Either is the failure of the input, which is what the host puts right.
+	good := login
 	login = map[string]credential.Lease{issuer.InputName: loginLease(r.env.address, strings.TrimSpace(readFile(t, r.env.deniedFile)), "")}
 	if err := issue("view"); seen(err) != "access required" || slotOf(err) != issuer.InputName {
 		t.Errorf("a token whose policy does not allow: %q (%v)", seen(err), err)
@@ -119,76 +138,26 @@ func TestIntegrationStandardRefusalsReachTheHostAsTheirClasses(t *testing.T) {
 	if err := issue("view"); seen(err) != "sign-in required" || slotOf(err) != issuer.InputName {
 		t.Errorf("a token that Vault does not know: %q (%v)", seen(err), err)
 	}
+	// A Vault that cannot be reached (the address of the login), and one whose certificate is not trusted (what the settings name).
+	login = map[string]credential.Lease{issuer.InputName: r.loginAt("https://127.0.0.1:1")}
+	if got := seen(issue("view")); got != "unavailable" {
+		t.Errorf("a Vault that is not there: %q", got)
+	}
+	login = good
+	trusted := r.current()
+	r.change(func(s *config.Settings) { s.CACert = r.env.clusterCA }) // The wrong authority: Vault's certificate is not signed by it.
+	if got := seen(issue("view")); got != "unavailable" {
+		t.Errorf("a certificate that is not trusted: %q", got)
+	}
+	r.change(func(s *config.Settings) { *s = trusted })
+	if got := issue("view"); got != nil {
+		t.Errorf("with the right settings again: %v", got)
+	}
 	// What the plugin offers does not depend on Vault, or on the token.
 	if candidates, err := r.h.Discover(ctx, issuer.KubernetesID); err != nil || !slices.Equal(keys(candidates), []string{r.env.mount}) {
 		t.Errorf("discovery with no token: %q, %v", keys(candidates), err)
 	}
-}
-
-func TestIntegrationStandardAWSCredentialsAreOnesTheEmulatorKnowsForTheRoleOfTheParameter(t *testing.T) {
-	e := realAWS(t)
-	r := newReal(t, issuer.Standard)
-	r.change(func(s *config.Settings) { s.AWSMounts = []string{e.mount} })
-	t.Cleanup(func() { _ = r.admin.Sys().RevokePrefix(e.mount + "/creds") })
-	ctx := t.Context()
-
-	candidates, err := r.h.Discover(ctx, issuer.AWSID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(keys(candidates), []string{e.mount}) {
-		t.Fatalf("candidates %q, want the mount", keys(candidates))
-	}
-
-	// A role that assumes a role: the plugin finds that it makes STS credentials, and asks the engine's path for them.
-	var sts credential.Lease
-	if _, err = r.h.Issue(ctx, issuer.AWSID, e.mount, credentialtest.Attempt{Inputs: r.login(),
-		MaxTTL: time.Hour, Parameters: map[string]string{"role": "assume-demo", "role_session_name": "omniview-std"}, Lease: &sts,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(sts.Wipe)
-	accessKey, secretKey, session := material(sts)
-	if accessKey == "" || secretKey == "" || session == "" || sts.Revocation != credential.TTLBound || sts.Renewable {
-		t.Fatalf("STS credentials hold a session token and end of themselves: %+v", sts.Revocation)
-	}
-	if want := e.roleARN[strings.LastIndex(e.roleARN, "/")+1:]; !strings.HasSuffix(e.callerARN(t, accessKey, session), ":assumed-role/"+want+"/omniview-std") {
-		t.Errorf("the emulator says the credentials are %s", e.callerARN(t, accessKey, session))
-	}
-
-	// A role of an IAM user: Vault makes the user and its key, and the key is renewable with the lease; nothing revokes it but its end.
-	var iam credential.Lease
-	result, err := r.h.Issue(ctx, issuer.AWSID, e.mount, credentialtest.Attempt{Inputs: r.login(), MaxTTL: time.Hour, Parameters: map[string]string{"role": "iam-demo"}, Lease: &iam})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(iam.Wipe)
-	accessKey, secretKey, session = material(iam)
-	if accessKey == "" || secretKey == "" || session != "" || iam.Revocation != credential.TTLBound {
-		t.Fatalf("the credentials of an IAM user: no session token, and ending of themselves (%q)", session)
-	}
-	if arn := e.callerARN(t, accessKey, ""); !strings.Contains(arn, ":user/vault-") {
-		t.Errorf("the emulator says the key is %s", arn)
-	}
-	if _, err = r.h.Revoke(ctx, result); err == nil {
-		t.Error("the plugin declares no revocation, and the SDK let one be asked")
-	}
-	if user := e.callerARN(t, accessKey, ""); !strings.Contains(user, ":user/vault-") {
-		t.Errorf("the key stopped working: %s", user)
-	}
-
-	// A role that is not there.
-	var none credential.Lease
-	defer none.Wipe()
-	_, err = r.h.Issue(ctx, issuer.AWSID, e.mount, credentialtest.Attempt{Inputs: r.login(), MaxTTL: time.Hour, Parameters: map[string]string{"role": "no-such-role"}, Lease: &none})
-	if got := seen(err); got != "not configured" {
-		t.Errorf("a role that is not there: %q (%v)", got, err)
-	}
-	for _, line := range strings.Split(r.log.text(), "\n") {
-		if strings.Contains(line, secretKey) || strings.Contains(line, session) && session != "" {
-			t.Fatal("the log holds a credential")
-		}
-	}
+	r.noTokensInTheLogOnly()
 }
 
 // Vault revokes what a token made when the token ends, so a lease is asked for no longer than the token has left: a token of half an hour

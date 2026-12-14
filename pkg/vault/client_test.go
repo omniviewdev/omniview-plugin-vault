@@ -135,6 +135,77 @@ func TestAListThatHoldsNothingIsEmptyAndOneThatNoMountServesIsAnError(t *testing
 	}
 }
 
+// Vault's handler of a synchronous revocation answers every failure of it with a 400, as it does for a request that is invalid, so the
+// status says nothing of it: a revocation that failed is told from a refusal by the operation that it was.
+func TestARevocationThatVaultCouldNotCarryOutIsARevokeErrorWhateverItsText(t *testing.T) {
+	for name, text := range map[string]string{
+		"the engine cannot reach the cloud":   vaulttest.RevokeFailsAWS,
+		"the engine cannot reach the cluster": vaulttest.RevokeFailsKubernetes,
+		"the storage cannot give the lease":   vaulttest.RevokeFailsToRead("kubernetes/creds/view/abc"),
+		"a text of another kind":              "something else",
+	} {
+		s := newServer(t)
+		c := clientOf(t, s, goodToken)
+		s.Fail("sys/leases/revoke", http.StatusBadRequest, 0, text)
+
+		err := c.Revoke(t.Context(), "kubernetes/creds/view/abc")
+
+		var revoke *vault.RevokeError
+		var refused *vault.Error
+		if !errors.As(err, &revoke) || !errors.As(err, &refused) || refused.Status != http.StatusBadRequest {
+			t.Errorf("%s: Revoke = %v: a failed revocation is a RevokeError, which is Vault's answer as well", name, err)
+		}
+	}
+
+	// The other answers of Vault are what they are, to a revocation as to any request.
+	for name, status := range map[string]int{"a policy that refuses": http.StatusForbidden, "a route that is not there": http.StatusNotFound,
+		"vault is sealed": http.StatusServiceUnavailable, "a failure of vault": http.StatusInternalServerError} {
+		s := newServer(t)
+		c := clientOf(t, s, goodToken)
+		s.Fail("sys/leases/revoke", status, 0, "something")
+
+		err := c.Revoke(t.Context(), "kubernetes/creds/view/abc")
+
+		var revoke *vault.RevokeError
+		var refused *vault.Error
+		if errors.As(err, &revoke) || !errors.As(err, &refused) || refused.Status != status {
+			t.Errorf("%s: Revoke = %v", name, err)
+		}
+	}
+
+	// It is the revocation that is told so: the 400 of a renewal that Vault refuses is a refusal.
+	s := newServer(t)
+	c := clientOf(t, s, goodToken)
+	s.Fail("sys/leases/renew", http.StatusBadRequest, 0, "lease is not renewable")
+	_, err := c.Renew(t.Context(), "kubernetes/creds/view/abc", time.Hour)
+	var revoke *vault.RevokeError
+	if errors.As(err, &revoke) {
+		t.Errorf("a renewal that Vault refuses is not a failed revocation: %v", err)
+	}
+}
+
+// The ID of a lease is a secret of the lease, and Vault names it in some of its failures, which the plugin logs.
+func TestTheIDOfALeaseIsNotInTheTextOfAFailureOfARenewalOrARevocation(t *testing.T) {
+	const id = "kubernetes/creds/view/uXO7UttbsDcvUyxHqGnFePYR"
+	s := newServer(t)
+	c := clientOf(t, s, goodToken)
+	s.Fail("sys/leases/revoke", http.StatusBadRequest, 0, vaulttest.RevokeFailsToRead(id), "also "+id)
+	s.Fail("sys/leases/renew", http.StatusBadRequest, 0, vaulttest.RevokeFailsToRead(id))
+
+	_, renewal := c.Renew(t.Context(), id, time.Hour)
+	revocation := c.Revoke(t.Context(), id)
+
+	for name, err := range map[string]error{"a renewal": renewal, "a revocation": revocation} {
+		if err == nil || strings.Contains(err.Error(), id) || strings.Contains(err.Error(), "uXO7UttbsDcvUyxHqGnFePYR") {
+			t.Errorf("%s: %v", name, err)
+		}
+		var refused *vault.Error
+		if !errors.As(err, &refused) || !strings.Contains(err.Error(), "failed to read lease entry") {
+			t.Errorf("%s: the rest of Vault's text is kept for the log: %v", name, err)
+		}
+	}
+}
+
 func TestARefusalKeepsTheStatusAndTheTextOfVault(t *testing.T) {
 	s := newServer(t)
 	s.Token("hvs.narrow", "kubernetes/roles")

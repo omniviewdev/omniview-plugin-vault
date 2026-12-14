@@ -23,8 +23,8 @@ const (
 )
 
 // Types are the credential types that the plugin declares under the profile: the Standard profile has the Vault login, which a
-// person stores and which the issuers take as their input (InputName); the others have none, and the issuers of the Basic and the
-// Extended profiles sign in with the development token of the settings (see config.Connector.Client).
+// person stores and which the issuers take as their input (InputName); the Basic profile has none, and its issuer signs in with the
+// development token of the settings (see config.Connector.Client).
 func Types(profile Profile) []credential.Type {
 	if profile != Standard {
 		return nil
@@ -41,7 +41,7 @@ func Types(profile Profile) []credential.Type {
 			},
 			{
 				Name: FieldToken, Required: true, Secret: true, Format: "vault-token", Label: "Token",
-				Help: "A Vault token that is allowed to read the roles of the secrets engines.",
+				Help: "A Vault token that is allowed to make credentials from the roles of the secrets engines and to revoke their leases. What it makes ends when it ends.",
 			},
 			{
 				Name: FieldNamespace, Required: false, Format: "vault-namespace", Label: "Namespace",

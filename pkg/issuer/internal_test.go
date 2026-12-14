@@ -76,23 +76,26 @@ func TestACapIsKeptToWholeSecondsWithRoomForTheTimeBeforeThePluginAsksVault(t *t
 }
 
 func TestTheStateOfALeaseRoundTripsAndOnlyAnEncodingOfThePluginIsTaken(t *testing.T) {
-	state := leaseState{Lease: "kubernetes/creds/view/abc", Token: "tok", Ends: true}
+	state := leaseState{Lease: "kubernetes/creds/view/abc", Server: "https://vault.example.com:8200", Namespace: "team/a", Token: "tok"}
 	got, err := decodeState(state.encode())
-	if err != nil || got.Lease != state.Lease || got.Token != "tok" || !got.Ends {
+	if err != nil || got.Lease != state.Lease || got.Server != state.Server || got.Namespace != "team/a" || got.Token != "tok" {
 		t.Fatalf("%+v, %v", got, err)
 	}
-	if again, err := decodeState(leaseState{Lease: "x"}.encode()); err != nil || again.Ends {
-		t.Fatalf("a lease that is not known to end the credential: %+v, %v", again, err)
+	if again, err := decodeState(leaseState{Lease: "x", Server: "https://vault.example.com"}.encode()); err != nil || again.Namespace != "" || again.Token != "" {
+		t.Fatalf("a lease in the root namespace that cannot be renewed: %+v, %v", again, err)
 	}
 	for name, encoded := range map[string][]byte{
-		"nothing":          nil,
-		"text":             []byte("kubernetes/creds/view/abc"),
-		"another layout":   []byte(`{"v":2,"lease":"x"}`),
-		"no layout":        []byte(`{"lease":"x"}`),
-		"no lease":         []byte(`{"v":1}`),
-		"a lease too long": []byte(`{"v":1,"lease":"` + strings.Repeat("x", maxLeaseIDBytes+1) + `"}`),
-		"something else":   []byte(`[1,2]`),
-		"a number":         []byte(`1`),
+		"nothing":                         nil,
+		"text":                            []byte("kubernetes/creds/view/abc"),
+		"the layout that named no server": []byte(`{"v":1,"lease":"x"}`),
+		"that layout, with one":           []byte(`{"v":1,"lease":"x","server":"https://vault.example.com"}`),
+		"a layout to come":                []byte(`{"v":3,"lease":"x","server":"https://vault.example.com"}`),
+		"no layout":                       []byte(`{"lease":"x","server":"https://vault.example.com"}`),
+		"no lease":                        []byte(`{"v":2,"server":"https://vault.example.com"}`),
+		"no server":                       []byte(`{"v":2,"lease":"x"}`),
+		"a lease too long":                []byte(`{"v":2,"server":"https://vault.example.com","lease":"` + strings.Repeat("x", maxLeaseIDBytes+1) + `"}`),
+		"something else":                  []byte(`[1,2]`),
+		"a number":                        []byte(`1`),
 	} {
 		if _, err := decodeState(encoded); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -100,14 +103,122 @@ func TestTheStateOfALeaseRoundTripsAndOnlyAnEncodingOfThePluginIsTaken(t *testin
 	}
 }
 
-func TestAnIssuedLeaseKeepsTheTokenInItsStateOnlyWhenItCanBeRenewedAndSaysWhetherRevokingItEndsTheToken(t *testing.T) {
+func TestTheRevocationHandleHoldsOnlyTheLeaseAndWhereItWasMadeAndIsNeverTakenForAStateOrTheOtherWayRound(t *testing.T) {
+	state := leaseState{
+		Lease: "kubernetes/creds/view/abc", Server: "https://vault.example.com:8200", Namespace: "team/a",
+		Token: "the-token", AccessKeyID: "AKIAEXAMPLE", SecretAccessKey: "the-secret-key",
+	}
+	encoded := state.handle().encode()
+	got, err := decodeHandle(encoded)
+	if err != nil || got.Lease != state.Lease || got.Server != state.Server || got.Namespace != "team/a" {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	// Nothing but the lease and where it was made: whatever the state holds of the credential is not in it, and it is a value of its own.
+	var fields map[string]any
+	if err = json.Unmarshal(encoded, &fields); err != nil || len(fields) != 4 || fields["lease"] != state.Lease || fields["server"] != state.Server || fields["ns"] != "team/a" {
+		t.Errorf("the handle is %s", encoded)
+	}
+	for _, secret := range []string{"the-token", "AKIAEXAMPLE", "the-secret-key"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("the handle holds %q", secret)
+		}
+	}
+	if string(encoded) == string(state.encode()) || strings.Contains(string(state.encode()), string(encoded)) {
+		t.Error("the handle is the state, or a slice of it")
+	}
+	// In the root namespace it holds no namespace.
+	var root map[string]any
+	if err = json.Unmarshal(revocationHandle{Lease: "x", Server: "https://vault.example.com"}.encode(), &root); err != nil || len(root) != 3 {
+		t.Errorf("the handle of a lease in the root namespace is %v", root)
+	}
+	// A handle is not a state, and a state is not a handle: each has its own layout.
+	if _, err = decodeState(encoded); err == nil {
+		t.Error("a handle was taken for a state")
+	}
+	if _, err = decodeHandle(state.encode()); err == nil {
+		t.Error("a state was taken for a handle")
+	}
+	for name, bad := range map[string][]byte{
+		"nothing":          nil,
+		"text":             []byte("kubernetes/creds/view/abc"),
+		"no layout":        []byte(`{"lease":"x","server":"https://vault.example.com"}`),
+		"a layout to come": []byte(`{"v":2,"lease":"x","server":"https://vault.example.com"}`),
+		"no lease":         []byte(`{"v":1,"server":"https://vault.example.com"}`),
+		"no server":        []byte(`{"v":1,"lease":"x"}`),
+		"a lease too long": []byte(`{"v":1,"server":"https://vault.example.com","lease":"` + strings.Repeat("x", maxLeaseIDBytes+1) + `"}`),
+		"something else":   []byte(`[1,2]`),
+		"a number":         []byte(`1`),
+	} {
+		if _, err = decodeHandle(bad); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestARevokeIsForTheLeaseThatTheHandleNamesOrElseTheOneThatTheStateNames(t *testing.T) {
+	state := leaseState{Lease: "a/creds/r/1", Server: "https://vault.example.com", Namespace: "team/a", Token: "the-token"}
+	handle := revocationHandle{Lease: "a/creds/r/2", Server: "https://vault.example.com"}
+	for name, tc := range map[string]struct {
+		handle, state []byte
+		want          revocationHandle
+		ok            bool
+	}{
+		"the handle": {handle.encode(), nil, handle, true},
+		"the state, of a host that has no handle": {nil, state.encode(), revocationHandle{Version: 0, Lease: "a/creds/r/1", Server: "https://vault.example.com", Namespace: "team/a"}, true},
+		"a state given as the handle":             {state.encode(), nil, revocationHandle{}, false},
+		"a handle given as the state":             {nil, handle.encode(), revocationHandle{}, false},
+		"a handle that is not one":                {[]byte("x"), nil, revocationHandle{}, false},
+		"a state that is not one":                 {nil, []byte("x"), revocationHandle{}, false},
+	} {
+		got, err := named(tc.handle, tc.state)
+		if (err == nil) != tc.ok || (tc.ok && (got.Lease != tc.want.Lease || got.Server != tc.want.Server || got.Namespace != tc.want.Namespace)) {
+			t.Errorf("%s: %+v, %v", name, got, err)
+		}
+	}
+}
+
+func TestAHandleFitsTheSDKsLimitUntilTheNamesInItAreVeryLong(t *testing.T) {
+	// What a lease is named by in practice is a small part of the limit.
+	if usual := (revocationHandle{Lease: "kubernetes/creds/view/AbCdEfGhIjKlMnOpQrStUvWx", Server: "https://vault.example.com:8200", Namespace: "admin/team-a"}); !usual.fits() {
+		t.Errorf("the handle of a usual lease is %d bytes", len(usual.encode()))
+	}
+	// The longest that a mount, a role, a login's namespace and a server may be together do not fit, and what does is exactly the limit.
+	longest := revocationHandle{
+		Lease:  strings.Repeat("m", 128) + "/creds/" + strings.Repeat("r", 128) + "/" + strings.Repeat("x", 24),
+		Server: "https://" + strings.Repeat("h", 60) + ".example.com:8200", Namespace: strings.Repeat("n", maxNamespaceBytes),
+	}
+	if longest.fits() {
+		t.Errorf("the handle of the longest lease is %d bytes, within %d", len(longest.encode()), maxHandleBytes)
+	}
+	at := revocationHandle{Lease: "kubernetes/creds/view/abc", Server: "https://vault.example.com"}
+	at.Namespace = strings.Repeat("n", maxHandleBytes-len(at.encode())-len(`,"ns":""`))
+	if len(at.encode()) != maxHandleBytes || !at.fits() {
+		t.Fatalf("the handle is %d bytes", len(at.encode()))
+	}
+	at.Namespace += "n"
+	if at.fits() {
+		t.Errorf("a handle of %d bytes fits", len(at.encode()))
+	}
+}
+
+func TestATokenIsGivenAStateToRenewItByAndAHandleToRevokeItByOnlyWhereRevokingItsLeaseEndsIt(t *testing.T) {
 	expires := time.Unix(1_800_000_000, 0)
+	made := leaseState{Lease: "kubernetes/creds/view/abc", Server: "https://vault.example.com:8200", Namespace: "team/a"}
+	standard := &kubernetes{profile: Standard}
 	for _, renewable := range []bool{false, true} {
 		for _, ends := range []bool{false, true} {
-			issued := lease("the-token", &vault.Secret{LeaseID: "kubernetes/creds/view/abc", Renewable: renewable}, expires, credential.Claim{}, false, ends)
+			issued := standard.lease("the-token", &vault.Secret{LeaseID: made.Lease, Renewable: renewable}, expires, made, ends, credential.Claim{}, false)
+			if !ends {
+				// Nothing that is done to the lease ends the token: there is nothing to revoke it by, so it is stated unrevocable, and it is
+				// not renewed (it is replaced before it ends, as a token that cannot be renewed is).
+				if len(issued.IssuerPrivateState) != 0 || issued.Renewable || len(issued.RevocationHandle) != 0 || !issued.Unrevocable {
+					t.Errorf("renewable=%v: a token that revoking does not end was given a state, a handle or was renewable, or is not stated unrevocable: %+v", renewable, issued)
+				}
+				continue
+			}
 			state, err := decodeState(issued.IssuerPrivateState)
-			if err != nil || state.Lease != "kubernetes/creds/view/abc" || state.Ends != ends {
-				t.Fatalf("renewable=%v ends=%v: %+v, %v", renewable, ends, state, err)
+			if err != nil || state.Lease != made.Lease || state.Server != made.Server || state.Namespace != made.Namespace {
+				t.Fatalf("renewable=%v: %+v, %v", renewable, state, err)
 			}
 			if renewable != (state.Token == "the-token") || (!renewable && strings.Contains(string(issued.IssuerPrivateState), "the-token")) {
 				t.Errorf("renewable=%v: the state holds the token: %v", renewable, state.Token != "")
@@ -115,7 +226,71 @@ func TestAnIssuedLeaseKeepsTheTokenInItsStateOnlyWhenItCanBeRenewedAndSaysWhethe
 			if issued.Renewable != renewable || len(issued.Target) != 0 {
 				t.Errorf("renewable=%v: %+v", renewable, issued)
 			}
+			// The handle is the lease and its server, whether or not the state holds the token, and the lease is not unrevocable.
+			handle, err := decodeHandle(issued.RevocationHandle)
+			if err != nil || handle.Lease != made.Lease || handle.Server != made.Server || handle.Namespace != made.Namespace || issued.Unrevocable {
+				t.Fatalf("renewable=%v: the handle is %+v, %v, and the lease is unrevocable: %v", renewable, handle, err, issued.Unrevocable)
+			}
+			if strings.Contains(string(issued.RevocationHandle), "the-token") {
+				t.Errorf("renewable=%v: the handle holds the token", renewable)
+			}
 		}
+	}
+	// The leases of the Basic profile end of themselves (they are TTL-bound), so it states nothing of how they are revoked, which a host that
+	// negotiated the handle refuses of an issuer that declares no revocation.
+	basic := &kubernetes{profile: Basic}
+	for _, ends := range []bool{false, true} {
+		if issued := basic.lease("the-token", &vault.Secret{LeaseID: made.Lease}, expires, made, ends, credential.Claim{}, false); len(issued.RevocationHandle) != 0 || issued.Unrevocable {
+			t.Errorf("ends=%v: the Basic profile stated how a lease is revoked: %+v", ends, issued)
+		}
+	}
+}
+
+func TestAnAWSLeaseHoldsTheKeyInItsStateOnlyWhenItCanBeRenewedAndNeverInItsHandleAndSTSCredentialsAreUnrevocable(t *testing.T) {
+	expires := time.Unix(1_800_000_000, 0)
+	made := leaseState{Lease: "aws/creds/iam/abc", Server: "https://vault.example.com:8200"}
+	for _, renewable := range []bool{false, true} {
+		issued := awsLease("AKIAEXAMPLE", "the-secret-key", "", &vault.Secret{LeaseID: made.Lease, Renewable: renewable}, expires, made)
+		state, err := decodeState(issued.IssuerPrivateState)
+		if err != nil || state.Lease != made.Lease || state.Server != made.Server {
+			t.Fatalf("renewable=%v: %+v, %v", renewable, state, err)
+		}
+		if kept := state.AccessKeyID == "AKIAEXAMPLE" && state.SecretAccessKey == "the-secret-key"; kept != renewable || issued.Renewable != renewable {
+			t.Errorf("renewable=%v: the key is in the state: %v, and the lease is renewable: %v", renewable, kept, issued.Renewable)
+		}
+		if !renewable && strings.Contains(string(issued.IssuerPrivateState), "the-secret-key") {
+			t.Error("the state of a lease that cannot be renewed holds the secret key")
+		}
+		// The handle is the lease and its server, whether or not the state holds the key: the key is never in what a host keeps for good.
+		handle, err := decodeHandle(issued.RevocationHandle)
+		if err != nil || handle.Lease != made.Lease || handle.Server != made.Server || issued.Unrevocable {
+			t.Fatalf("renewable=%v: the handle is %+v, %v, and the lease is unrevocable: %v", renewable, handle, err, issued.Unrevocable)
+		}
+		if strings.Contains(string(issued.RevocationHandle), "the-secret-key") || strings.Contains(string(issued.RevocationHandle), "AKIAEXAMPLE") {
+			t.Errorf("renewable=%v: the handle holds the key", renewable)
+		}
+	}
+	// STS credentials hold a session token, and revoking their lease does not end them: nothing to revoke them by, nothing to renew, and so
+	// they are stated unrevocable.
+	sts := awsLease("ASIAEXAMPLE", "the-secret-key", "the-session", &vault.Secret{LeaseID: "aws/sts/deploy/abc", Renewable: false}, expires, made)
+	if len(sts.IssuerPrivateState) != 0 || sts.Renewable || len(sts.RevocationHandle) != 0 || !sts.Unrevocable {
+		t.Errorf("STS credentials were given a state or a handle, are renewable, or are not stated unrevocable: %+v", sts)
+	}
+	// And what Vault made with no lease has none to be revoked by.
+	none := awsLease("AKIAEXAMPLE", "the-secret-key", "", &vault.Secret{Renewable: true}, expires, made)
+	if len(none.IssuerPrivateState) != 0 || none.Renewable || len(none.RevocationHandle) != 0 || !none.Unrevocable {
+		t.Errorf("credentials with no lease were given a state or a handle, are renewable, or are not stated unrevocable: %+v", none)
+	}
+}
+
+func TestALeaseIsNamedInTheLogByAShortDigestAndNotByItsID(t *testing.T) {
+	id, other := "kubernetes/creds/view/AbCdEfGhIjKlMnOpQrStUvWx", "kubernetes/creds/view/AbCdEfGhIjKlMnOpQrStUvWy"
+	ref := leaseRef(id)
+	if len(ref) != 12 || strings.Trim(ref, "0123456789abcdef") != "" || strings.Contains(ref, "AbCdEf") {
+		t.Errorf("the digest of a lease is %q", ref)
+	}
+	if leaseRef(id) != ref || leaseRef(other) == ref {
+		t.Error("the digest names one lease, and the same each time")
 	}
 }
 
@@ -182,19 +357,6 @@ func TestAHostIsPublicWhenAnyClientWouldFindTheSameServerAtIt(t *testing.T) {
 	}
 }
 
-func TestDurationsAreTimesOrSecondsAndAlwaysPositive(t *testing.T) {
-	for text, want := range map[string]time.Duration{"30m": 30 * time.Minute, "1h30m": 90 * time.Minute, "1500": 1500 * time.Second, "3600": time.Hour, "10s": 10 * time.Second} {
-		if got, err := duration(text); err != nil || got != want {
-			t.Errorf("%q = %v, %v", text, got, err)
-		}
-	}
-	for _, text := range []string{"", "soon", "0", "-5", "-5m", "0s", "1.5", "99999999999", "100000h", "1h "} {
-		if _, err := duration(text); err == nil {
-			t.Errorf("%q was accepted", text)
-		}
-	}
-}
-
 func TestTextFromVaultIsPrintableAndShort(t *testing.T) {
 	if got := text("view\x00\n\t(ok)", 256); got != "view(ok)" {
 		t.Errorf("%q", got)
@@ -242,38 +404,5 @@ func TestARoleIsReadFromTheAnswerOfVault(t *testing.T) {
 	var absent *role
 	if absent.bindsInCluster() {
 		t.Error("a role that could not be read is not known to bind a ClusterRole")
-	}
-}
-
-func TestAnAWSKeyIsThePathOfTheCredentialsAndRoundTrips(t *testing.T) {
-	for text, want := range map[string]awsKey{
-		"aws/creds/iam":         {Mount: "aws", Kind: "creds", Role: "iam"},
-		"aws/sts/deploy":        {Mount: "aws", Kind: "sts", Role: "deploy"},
-		"team/aws/sts/deploy":   {Mount: "team/aws", Kind: "sts", Role: "deploy"},
-		"team/aws/creds/ro-1.2": {Mount: "team/aws", Kind: "creds", Role: "ro-1.2"},
-		"creds/creds/creds":     {Mount: "creds", Kind: "creds", Role: "creds"},
-		"sts/sts/sts":           {Mount: "sts", Kind: "sts", Role: "sts"},
-		// Of two of the words that end a mount, the last is the one that does: what follows it is a role, and a role has no slash.
-		"a/creds/b/sts/c":   {Mount: "a/creds/b", Kind: "sts", Role: "c"},
-		"a/sts/b/creds/c":   {Mount: "a/sts/b", Kind: "creds", Role: "c"},
-		"a/creds/b/creds/c": {Mount: "a/creds/b", Kind: "creds", Role: "c"},
-	} {
-		got, ok := parseAWSKey(text)
-		if !ok || got != want || got.String() != text {
-			t.Errorf("%q: %+v %v (%q)", text, got, ok, got.String())
-		}
-	}
-	// A key is put into the path of a request that is made with the plugin's token, so what is accepted is exactly a mount and a role.
-	for _, text := range []string{
-		"", "iam", "aws/iam", "aws/creds", "aws/creds/", "aws/sts/", "/creds/iam", "/sts/deploy", "aws/creds/iam/", "aws/sts/deploy/",
-		"aws/creds/a/b", "aws//creds/iam", "aws/creds//iam", "../creds/iam", "aws/../sys/creds/iam", "aws/./creds/iam", "aws/creds/../roles/iam",
-		"aws/sts/../creds/iam", "aws/creds/..", "aws/creds/.", "aws/creds/-iam", "aws/creds/iam-", "aws/creds/.iam", "aws/creds/iam.",
-		"aws/creds/iam?x=1", "aws/creds/iam#x", "aws/creds/ia m", "aws/creds/iam\n", "a b/creds/iam", "aws/creds/iam%2f..", "aws/creds/i\x00am",
-		"aws/other/iam", "aws/credentials/iam", "aws/creds/" + strings.Repeat("x", 129), strings.Repeat("a", 129) + "/creds/iam",
-		"aws/creds/iam?cluster_role_binding=true", "sys/leases/revoke", "aws/config/root", "aws/roles/iam",
-	} {
-		if got, ok := parseAWSKey(text); ok {
-			t.Errorf("%q was accepted as %+v", text, got)
-		}
 	}
 }

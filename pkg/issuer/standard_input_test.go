@@ -56,7 +56,7 @@ func TestStandardIsToldNoLoginAsTheInputIsRequiredAndAsksVaultNothing(t *testing
 			return err
 		},
 		"aws": func() error {
-			r := newAWSRigFor(t, issuer.Standard)
+			r := newAWSRig(t)
 			_, _, err := r.issueAWS(awsMount, credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role": "iam"}, Inputs: map[string]credential.Lease{}})
 			if n := len(r.vault.Requests()); n != 0 {
 				t.Errorf("aws: Vault was asked %d times", n)
@@ -207,7 +207,7 @@ func TestStandardAsksForNoLeaseOfALoginThatEndsTooSoonAndSaysThatAPersonSignsInA
 }
 
 func TestStandardSignsInAgainWithTheLoginOfTheHostToRenewALeaseAndLogsNoToken(t *testing.T) {
-	r := newAWSRigFor(t, issuer.Standard)
+	r := newAWSRig(t)
 	if err := os.WriteFile(r.tokenFile, []byte("hvs.not-the-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

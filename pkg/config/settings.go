@@ -97,7 +97,7 @@ func Declarations() []settings.Setting {
 	return []settings.Setting{
 		{
 			ID: SettingAddress, Label: "Vault address",
-			Description: "The URL of the Vault server, such as https://vault.example.com:8200. When it is empty the plugin uses the VAULT_ADDR environment variable of Omniview, and then " + DefaultAddress + ". A server that is not on the loopback interface must use https.",
+			Description: "The URL of the Vault server of the basic profile, such as https://vault.example.com:8200. When it is empty the plugin uses the VAULT_ADDR environment variable of Omniview, and then " + DefaultAddress + ". A server that is not on the loopback interface must use https. The standard profile, which is the default, signs in at the address of the Vault login that the credential names, and ignores this.",
 			Type:        settings.Text, Default: "",
 			Validator: func(value any) settings.ValidationResult {
 				text, _ := value.(string)
@@ -119,13 +119,13 @@ func Declarations() []settings.Setting {
 		},
 		{
 			ID: SettingTokenFile, Label: "Vault token file (development only)",
-			Description: "A file that holds the Vault token the plugin signs in with. This is a development setting: until the host can give the plugin a credential for Vault, the plugin needs a token of its own, and it never stores or shows it. The token needs the policy in the plugin's README.",
+			Description: "A file that holds the Vault token that the basic profile signs in with. This is a development setting: the plugin needs a token of its own there, and it never stores or shows it. The token needs the policy in the plugin's README. The standard profile, which is the default, signs in with the token of the Vault login that the credential names, and ignores this.",
 			Type:        settings.Text, Default: "", DevOnly: true,
 			FileSelection: &settings.SettingFileSelection{Enabled: true, AllowFolders: false, Multiple: false},
 		},
 		{
 			ID: SettingTokenEnv, Label: "Vault token environment variable (development only)",
-			Description: "The environment variable of Omniview that holds the Vault token, read when no token file is set. This is a development setting; it is empty to read none.",
+			Description: "The environment variable of Omniview that holds the Vault token of the basic profile, read when no token file is set. This is a development setting; it is empty to read none. The standard profile, which is the default, ignores it.",
 			Type:        settings.Text, Default: DefaultTokenEnv, DevOnly: true,
 			Validator: func(value any) settings.ValidationResult {
 				text, _ := value.(string)
@@ -138,12 +138,12 @@ func Declarations() []settings.Setting {
 		},
 		{
 			ID: SettingVaultNamespace, Label: "Vault namespace",
-			Description: "The Vault namespace to work in (Vault Enterprise and HCP Vault). Leave it empty for none.",
+			Description: "The Vault namespace that the basic profile works in (Vault Enterprise and HCP Vault). Leave it empty for none. The standard profile, which is the default, works in the namespace of the Vault login that the credential names, and ignores this.",
 			Type:        settings.Text, Default: "",
 		},
 		{
 			ID: SettingMounts, Label: "Kubernetes secrets engine mounts",
-			Description: "The paths where Vault's Kubernetes secrets engine is mounted. The plugin offers the roles of each to make service account tokens from.",
+			Description: "The paths where Vault's Kubernetes secrets engine is mounted. The plugin offers each as a candidate to make service account tokens from (the basic profile offers the roles of each).",
 			Type:        settings.Text, Default: []string{DefaultMount},
 			Validator: func(value any) settings.ValidationResult {
 				for _, mount := range texts(value) {

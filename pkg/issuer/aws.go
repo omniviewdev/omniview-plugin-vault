@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -20,9 +19,9 @@ import (
 // AWSID is the ID of the issuer of AWS credentials.
 const AWSID = "aws"
 
-// The parameters of the AWS issuer, which are the values that Vault's AWS secrets engine takes of a request for credentials. They
-// apply to the STS credentials of a role that assumes a role or federates a user: the access key of an IAM user has no life of its
-// own to ask for, and no role to assume.
+// The parameters of the AWS issuer besides the role, which are the values that Vault's AWS secrets engine takes of a request for
+// credentials. They apply to the STS credentials of a role that assumes a role or federates a user: the access key of an IAM user has
+// no life of its own to ask for, and no role to assume.
 const (
 	// ParamRoleARN is the role to assume, which a role of the engine that allows several needs to be told.
 	ParamRoleARN = "role_arn"
@@ -45,28 +44,21 @@ const (
 // aws issues the credentials of Vault's AWS secrets engine.
 type aws struct {
 	Deps
-	profile Profile
 }
 
 // AWS is the issuer of AWS credentials (core.aws-credentials/v1) from the roles of Vault's AWS secrets engine: an IAM user and an
-// access key for a role of that type (a lease, which can be renewed and revoked), and STS credentials for a role that assumes a role
-// or federates a user (these end when AWS ends them, and nothing revokes them). It needs a host that negotiated the AWS credential type, so only the
-// Standard and Extended profiles declare it (see All). The Standard profile's leases end of themselves, and a lease of an IAM user's
-// key is not revoked in Vault when the host lets go of it.
-func AWS(deps Deps, profile Profile) credential.Issuer {
-	a := &aws{Deps: deps, profile: profile}
-	issuer := credential.Issuer{
+// access key for a role of that type (a lease, which can be renewed and revoked: revoking it deletes the user), and STS credentials
+// for a role that assumes a role or federates a user (these end when AWS ends them, and nothing revokes them early). It needs a host
+// that negotiated the AWS credential type, so only the Standard profile declares it (see All).
+func AWS(deps Deps) credential.Issuer {
+	a := &aws{Deps: deps}
+	return credential.Issuer{
 		ID: AWSID, Produces: credential.TypeAWSCredentials, Revocation: credential.Explicit,
 		Title: "AWS credentials", Category: credential.CategoryCloud, Icon: "cloud",
 		Description: "AWS access keys or temporary credentials, made by a role of a Vault AWS secrets engine.",
-		Parameters:  []credential.Field{ttlParameter(), roleARNParameter(), roleSessionNameParameter()},
-		Requires:    inputs(profile), Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: a.revoke,
+		Parameters:  []credential.Field{roleParameter("AWS"), roleARNParameter(), roleSessionNameParameter()},
+		Requires:    inputs(Standard), Discover: a.discover, Issue: a.issue, Renew: a.renew, Revoke: deps.revoke,
 	}
-	if profile == Standard {
-		issuer.Parameters = []credential.Field{roleParameter("AWS"), roleARNParameter(), roleSessionNameParameter()}
-		issuer.Revocation, issuer.Revoke = credential.TTLBound, nil
-	}
-	return issuer
 }
 
 func roleARNParameter() credential.Field {
@@ -83,33 +75,16 @@ func roleSessionNameParameter() credential.Field {
 	}
 }
 
-// awsKey is a candidate key: the path that Vault serves the credentials of a role at, as the Kubernetes issuer's is.
+// awsKey is the path that Vault serves the credentials of a role at: an IAM user's access key at one path of the engine, and STS
+// credentials at the other.
 type awsKey struct{ Mount, Kind, Role string }
 
 func (k awsKey) String() string { return k.Mount + "/" + k.Kind + "/" + k.Role }
-
-func parseAWSKey(text string) (awsKey, bool) {
-	at, kind := -1, ""
-	for _, candidate := range []string{awsCreds, awsSTS} {
-		if i := strings.LastIndex(text, "/"+candidate+"/"); i > at {
-			at, kind = i, candidate
-		}
-	}
-	if at < 0 {
-		return awsKey{}, false
-	}
-	k := awsKey{Mount: text[:at], Kind: kind, Role: text[at+len(kind)+2:]}
-	if !vault.ValidMount(k.Mount) || !vault.ValidRole(k.Role) {
-		return awsKey{}, false
-	}
-	return k, true
-}
 
 // awsRole is what the plugin knows of a role of the AWS engine.
 type awsRole struct {
 	// credentialType is iam_user, assumed_role or federation_token.
 	credentialType string
-	roleARNs       []string
 	defaultTTL     time.Duration
 }
 
@@ -118,13 +93,6 @@ func awsRoleOf(data map[string]any) *awsRole {
 	r.credentialType, _ = data["credential_type"].(string)
 	if types, ok := data["credential_types"].([]any); ok && r.credentialType == "" && len(types) != 0 {
 		r.credentialType, _ = types[0].(string)
-	}
-	if list, ok := data["role_arns"].([]any); ok {
-		for _, item := range list {
-			if arn, ok := item.(string); ok {
-				r.roleARNs = append(r.roleARNs, arn)
-			}
-		}
 	}
 	r.defaultTTL = seconds(data["default_sts_ttl"])
 	return r
@@ -135,138 +103,19 @@ func (r *awsRole) sts() bool {
 	return r != nil && (r.credentialType == "assumed_role" || r.credentialType == "federation_token")
 }
 
-func readAWSRoles(ctx context.Context, client *vault.Client, mount string, names []string) map[string]*awsRole {
-	var (
-		mu    sync.Mutex
-		wg    sync.WaitGroup
-		found = make(map[string]*awsRole, len(names))
-		slots = make(chan struct{}, roleReaders)
-	)
-	for _, name := range names {
-		wg.Add(1)
-		slots <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			var r *awsRole
-			if secret, err := client.Read(ctx, mount+"/roles/"+name); err == nil && secret != nil {
-				r = awsRoleOf(secret.Data)
-			}
-			mu.Lock()
-			found[name] = r
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	return found
-}
-
-// discover lists the roles of the configured AWS mounts as candidates, as the Kubernetes issuer does; under the Standard profile it
-// lists the mounts and does not ask Vault. None is configured by default.
+// discover offers the AWS mounts of the settings as candidates (see mounts). None is configured by default.
 func (a *aws) discover(ctx context.Context) ([]credential.Candidate, error) {
-	s := a.Settings()
-	if len(s.AWSMounts) == 0 {
-		return nil, nil
-	}
-	if a.profile == Standard {
-		return a.mounts(ctx, s), nil
-	}
-	client, err := a.Client(s)
-	if err != nil {
-		return nil, discovery(failure(ctx, nil, err))
-	}
-	var (
-		candidates []credential.Candidate
-		failed     error
-		listed     int
-	)
-	for _, mount := range s.AWSMounts {
-		found, err := a.candidates(ctx, client, mount)
-		if err != nil {
-			a.Log.Warnw(ctx, "the roles of a mount could not be listed", "mount", mount, "error", err.Error())
-			if failed == nil {
-				failed = err
-			}
-			continue
-		}
-		listed++
-		candidates = append(candidates, found...)
-	}
-	if listed == 0 && failed != nil {
-		return nil, discovery(failure(ctx, client, failed))
-	}
-	slices.SortFunc(candidates, func(x, y credential.Candidate) int { return strings.Compare(x.Key, y.Key) })
-	if len(candidates) > maxCandidates {
-		a.Log.Warnw(ctx, "Vault has more roles than the host can be offered; the rest are left out", "offered", maxCandidates, "roles", len(candidates))
-		candidates = candidates[:maxCandidates]
-	}
-	return candidates, nil
-}
-
-func (a *aws) candidates(ctx context.Context, client *vault.Client, mount string) ([]credential.Candidate, error) {
-	if !vault.ValidMount(mount) {
-		return nil, &vault.ConfigError{Reason: "a mount in the settings is not a path of a mount"}
-	}
-	names, err := client.List(ctx, mount+"/roles")
-	if err != nil {
-		return nil, err
-	}
-	slices.Sort(names)
-	names = slices.Compact(names)
-	details := readAWSRoles(ctx, client, mount, names)
-	provenance := text(fmt.Sprintf("HashiCorp Vault at %s, AWS secrets engine %s/", client.Address(), mount), credentialLabelBytes)
-	var out []credential.Candidate
-	for _, name := range names {
-		if !vault.ValidRole(name) {
-			continue
-		}
-		r := details[name]
-		offered := awsKey{Mount: mount, Kind: awsCreds, Role: name}
-		if r.sts() {
-			offered.Kind = awsSTS
-		}
-		if len(offered.String()) > maxKeyBytes {
-			a.Log.Warnw(ctx, "a role has a name too long to be offered", "mount", mount)
-			continue
-		}
-		out = append(out, credential.Candidate{Key: offered.String(), Metadata: credential.Metadata{
-			Type: credential.TypeAWSCredentials, IdentityLabel: awsLabel(offered, r), Provenance: provenance, PrivilegeTier: nil, TargetClaims: nil,
-		}})
-	}
-	return out, nil
-}
-
-func awsLabel(offered awsKey, r *awsRole) string {
-	what := "access key of an IAM user"
-	switch {
-	case r == nil:
-		what = "AWS credentials"
-	case r.credentialType == "assumed_role" && len(r.roleARNs) == 1:
-		what = "STS credentials for the role " + r.roleARNs[0]
-	case r.credentialType == "assumed_role":
-		what = "STS credentials for a role that is assumed"
-	case r.credentialType == "federation_token":
-		what = "STS credentials of a federated user"
-	}
-	return text(fmt.Sprintf("%s (%s): %s", offered.Role, offered.Mount, what), credentialLabelBytes)
+	return a.mounts(ctx, a.Settings()), nil
 }
 
 // awsOptions are what a request for credentials asks beyond the role.
 type awsOptions struct {
-	ttl     time.Duration
 	roleARN string
 	session string
 }
 
 func awsOptionsOf(parameters map[string]string) (awsOptions, error) {
 	var o awsOptions
-	if value, ok := parameters[ParamTTL]; ok {
-		ttl, err := duration(value)
-		if err != nil {
-			return awsOptions{}, credential.ErrInvalidParameters
-		}
-		o.ttl = ttl
-	}
 	if value, ok := parameters[ParamRoleARN]; ok {
 		if !strings.HasPrefix(value, "arn:") || len(value) > maxARNBytes {
 			return awsOptions{}, credential.ErrInvalidParameters
@@ -292,7 +141,7 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 	if err != nil {
 		return nil, err
 	}
-	sess, err := a.connect(ctx, a.profile, in.Input)
+	sess, err := a.connect(ctx, Standard, in.Input)
 	if err != nil {
 		return nil, err
 	}
@@ -302,15 +151,15 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 	if secret, readErr := client.Read(ctx, offered.Mount+"/roles/"+offered.Role); readErr == nil && secret != nil {
 		role = awsRoleOf(secret.Data)
 	}
-	if a.profile == Standard && role.sts() {
+	sts := role.sts()
+	if sts {
 		offered.Kind = awsSTS // The role is the person's to name, so what it makes is only known now.
 	}
-	sts := offered.Kind == awsSTS || role.sts()
 	body := map[string]any{}
 	switch {
 	case sts:
-		wanted := opts.ttl
-		if wanted == 0 && role != nil {
+		var wanted time.Duration
+		if role != nil {
 			wanted = role.defaultTTL
 		}
 		ttl, fits := asked(wanted, limit)
@@ -369,13 +218,19 @@ func (a *aws) issue(ctx context.Context, in credential.IssueRequest) (credential
 
 	expires := expiry(started, secret.Duration)
 	arn, _ := secret.Data["arn"].(string)
-	a.Log.Infow(ctx, "issued AWS credentials", "lease", secret.LeaseID, "mount", offered.Mount, "role", offered.Role, "kind", offered.Kind,
+	state := stateOf(client, secret.LeaseID)
+	if revocable(secret, session) && !state.handle().fits() {
+		discardLease(ctx, a.Log, client, secret.LeaseID)
+		a.Log.Warnw(ctx, "the mount, the role, the server and the namespace are too long to name the lease to the host in a revocation handle", "mount", offered.Mount, "role", offered.Role)
+		return nil, credential.ErrInvalidParameters
+	}
+	a.Log.Infow(ctx, "issued AWS credentials", "lease", leaseRef(secret.LeaseID), "mount", offered.Mount, "role", offered.Role, "kind", offered.Kind,
 		"arn", arn, "expires", expires, "renewable", secret.Renewable)
-	return awsLease(accessKey, secretKey, session, secret, expires), nil
+	return awsLease(accessKey, secretKey, session, secret, expires, state), nil
 }
 
 // mounts offers the AWS mounts of the settings as candidates, which is all that the Standard profile has to offer (see
-// kubernetes.mounts): the role is a parameter of the request.
+// kubernetes.mounts): the role is a parameter of the request, so nothing is listed and Vault is not asked.
 func (a *aws) mounts(ctx context.Context, s config.Settings) []credential.Candidate {
 	var out []credential.Candidate
 	for _, mount := range s.AWSMounts {
@@ -392,17 +247,9 @@ func (a *aws) mounts(ctx context.Context, s config.Settings) []credential.Candid
 	return slices.CompactFunc(out, func(x, y credential.Candidate) bool { return x.Key == y.Key })
 }
 
-// requested is the role that a request is for: under the Standard profile the candidate is the mount and the role is the
-// parameter of that name, and under the Extended profile the candidate is the path of the role. A request for what this issuer
-// did not offer is not found.
+// requested is the role that a request is for: the candidate is the mount and the role is the parameter of that name. A request for
+// what this issuer did not offer is not found.
 func (a *aws) requested(in credential.IssueRequest) (awsKey, error) {
-	if a.profile != Standard {
-		offered, ok := parseAWSKey(in.CandidateKey)
-		if !ok {
-			return awsKey{}, status.Error(codes.NotFound, "")
-		}
-		return offered, nil
-	}
 	if !vault.ValidMount(in.CandidateKey) {
 		return awsKey{}, status.Error(codes.NotFound, "")
 	}
@@ -412,22 +259,33 @@ func (a *aws) requested(in credential.IssueRequest) (awsKey, error) {
 	return awsKey{}, credential.ErrInvalidParameters
 }
 
-// awsLease is the credential that the host is given for what Vault made. STS credentials (they hold a session token) have a lease in
-// Vault too, but revoking it does not end them: AWS does. So the host is given nothing to revoke them by, and the lease ends with them.
-func awsLease(accessKey, secretKey, session string, secret *vault.Secret, expires time.Time) credential.IssuedLease {
+// revocable says whether revoking the lease of what Vault made ends it. STS credentials (they hold a session token) have a lease in Vault
+// too, but revoking it does not end them: AWS does. The key of an IAM user ends with its lease: Vault deletes the user. And what Vault made
+// with no lease has none to be revoked by.
+func revocable(secret *vault.Secret, session string) bool {
+	return secret.LeaseID != "" && session == ""
+}
+
+// awsLease is the credential that the host is given for what Vault made, with the state to renew it by and how the lease is revoked: the
+// revocation handle for the key of an IAM user, and for what is not revocable (see revocable) the statement that it is unrevocable, with no
+// state: there is nothing to revoke it or to renew it by, and the lease ends with the credentials.
+func awsLease(accessKey, secretKey, session string, secret *vault.Secret, expires time.Time, state leaseState) credential.IssuedLease {
 	var sessionToken []byte
 	if session != "" {
 		sessionToken = []byte(session)
 	}
 	issued := credential.Issued(credential.AWSCredentials([]byte(accessKey), []byte(secretKey), sessionToken), credential.Until(expires))
-	issued.Renewable = secret.Renewable && secret.LeaseID != ""
-	if secret.LeaseID != "" && session == "" {
-		state := leaseState{Lease: secret.LeaseID, Ends: true} // Vault deletes the IAM user, and the key goes with it.
-		if issued.Renewable {
-			state.AccessKeyID, state.SecretAccessKey, state.SessionToken = accessKey, secretKey, session
-		}
-		issued.IssuerPrivateState = state.encode()
+	if !revocable(secret, session) {
+		issued.Unrevocable = true
+		return issued
 	}
+	state.AccessKeyID, state.SecretAccessKey = "", ""
+	if secret.Renewable {
+		state.AccessKeyID, state.SecretAccessKey = accessKey, secretKey // Renewing extends the lease; the key that it delivers is the same.
+	}
+	issued.Renewable = secret.Renewable
+	issued.IssuerPrivateState = state.encode()
+	issued.RevocationHandle = state.handle().encode() // The lease and its server: not the key that the state may hold.
 	return issued
 }
 
@@ -438,9 +296,15 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 	if err != nil || state.AccessKeyID == "" || state.SecretAccessKey == "" {
 		return nil, status.Error(codes.FailedPrecondition, "") // The lease was not renewable when it was made: the host makes a new one.
 	}
-	sess, err := a.connect(ctx, a.profile, op.Input)
+	sess, err := a.connect(ctx, Standard, op.Input)
 	if err != nil {
 		return nil, err
+	}
+	if !state.madeBy(sess.client) {
+		// The login is for another Vault than the one that made the lease, which is not Vault's to renew there, and its ID is not sent
+		// to a server that did not make it: the host makes a new one.
+		a.Log.Warnw(ctx, "the login is for another Vault than the one that made the lease: the lease is not renewed", "lease", leaseRef(state.Lease))
+		return nil, status.Error(codes.FailedPrecondition, "")
 	}
 	client, limit := sess.client, sess.limit(op.MaxTTL)
 	increment, fits := within(limit)
@@ -452,7 +316,7 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 	}
 	secret, err := client.Renew(ctx, state.Lease, increment)
 	if err != nil {
-		a.Log.Warnw(ctx, "Vault did not renew a lease", "lease", state.Lease, "error", err.Error())
+		a.Log.Warnw(ctx, "Vault did not renew a lease", "lease", leaseRef(state.Lease), "error", err.Error())
 		if badRequest(err) || notFound(err) {
 			return nil, status.Error(codes.FailedPrecondition, "") // It cannot be renewed (it is gone, or never could be): the host makes a new one.
 		}
@@ -465,33 +329,8 @@ func (a *aws) renew(ctx context.Context, op credential.LeaseOperation) (credenti
 	if err != nil {
 		return nil, err
 	}
-	a.Log.Infow(ctx, "renewed a lease", "lease", state.Lease, "expires", expires, "renewable", renewable)
-	return awsLease(state.AccessKeyID, state.SecretAccessKey, state.SessionToken, &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires), nil
-}
-
-// revoke asks Vault to revoke the lease of an IAM user's access key, which deletes the user in AWS. STS credentials are given no state to
-// revoke them by: revoking their lease in Vault would not end them, so all that can be said of them is that AWS does.
-func (a *aws) revoke(ctx context.Context, op credential.LeaseOperation) (credential.Observation, error) {
-	if len(op.IssuerPrivateState) == 0 {
-		return credential.Observation{Outcome: credential.ObservationUnknown, ObservedAt: a.Now()}, nil
-	}
-	state, err := decodeState(op.IssuerPrivateState)
-	if err != nil {
-		return credential.Observation{}, status.Error(codes.FailedPrecondition, "")
-	}
-	if !state.Ends {
-		return credential.Observation{Outcome: credential.ObservationUnknown, ObservedAt: a.Now()}, nil
-	}
-	client, err := a.Client(a.Settings())
-	if err != nil {
-		return credential.Observation{}, failure(ctx, nil, err)
-	}
-	if err = client.Revoke(ctx, state.Lease); err != nil {
-		a.Log.Warnw(ctx, "Vault did not revoke a lease", "lease", state.Lease, "error", err.Error())
-		return credential.Observation{}, failure(ctx, client, err)
-	}
-	a.Log.Infow(ctx, "revoked a lease", "lease", state.Lease)
-	return credential.Observation{Outcome: credential.ObservationRevoked, ObservedAt: a.Now()}, nil
+	a.Log.Infow(ctx, "renewed a lease", "lease", leaseRef(state.Lease), "expires", expires, "renewable", renewable)
+	return awsLease(state.AccessKeyID, state.SecretAccessKey, "", &vault.Secret{LeaseID: state.Lease, Renewable: renewable}, expires, state), nil
 }
 
 // discardLease revokes a lease that was made and will not be delivered, so that what Vault made for it does not stay until it expires.
@@ -503,6 +342,6 @@ func discardLease(ctx context.Context, log Logger, client *vault.Client, leaseID
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
 	defer cancel()
 	if err := client.Revoke(ctx, leaseID); err != nil {
-		log.Warnw(ctx, "a lease that was not delivered could not be revoked; it ends when it expires", "lease", leaseID, "error", err.Error())
+		log.Warnw(ctx, "a lease that was not delivered could not be revoked; it ends when it expires", "lease", leaseRef(leaseID), "error", err.Error())
 	}
 }

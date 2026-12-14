@@ -27,7 +27,7 @@ func fieldNames(fields []credential.Field) (all, required []string) {
 	return all, required
 }
 
-func TestStandardDeclaresTypedParametersAndLeasesThatEndOfThemselves(t *testing.T) {
+func TestStandardDeclaresTypedParametersAndExplicitRevocation(t *testing.T) {
 	issuers := issuer.All(issuer.Deps{}, issuer.Standard)
 	if len(issuers) != 2 || issuers[0].ID != issuer.KubernetesID || issuers[1].ID != issuer.AWSID {
 		t.Fatalf("the standard profile declares the Kubernetes and the AWS issuers: %d issuers", len(issuers))
@@ -39,7 +39,7 @@ func TestStandardDeclaresTypedParametersAndLeasesThatEndOfThemselves(t *testing.
 		if !slices.Equal(names, wantParameters[declared.ID]) || !slices.Equal(required, []string{"role"}) {
 			t.Errorf("%s parameters %q, required %q", declared.ID, names, required)
 		}
-		if declared.Produces != wantProduces[declared.ID] || declared.Revocation != credential.TTLBound || declared.Revoke != nil || declared.Observe != nil ||
+		if declared.Produces != wantProduces[declared.ID] || declared.Revocation != credential.Explicit || declared.Revoke == nil || declared.Observe != nil ||
 			declared.Discover == nil || declared.Issue == nil || declared.Renew == nil || len(declared.Interaction) != 0 {
 			t.Errorf("%s: %+v", declared.ID, declared)
 		}
@@ -50,10 +50,8 @@ func TestStandardDeclaresTypedParametersAndLeasesThatEndOfThemselves(t *testing.
 }
 
 func TestOnlyStandardDeclaresTheTokenType(t *testing.T) {
-	for _, profile := range []issuer.Profile{issuer.Basic, issuer.Extended} {
-		if types := issuer.Types(profile); len(types) != 0 {
-			t.Errorf("%s declares a type", profile)
-		}
+	if types := issuer.Types(issuer.Basic); len(types) != 0 {
+		t.Errorf("the basic profile declares a type")
 	}
 	types := issuer.Types(issuer.Standard)
 	if len(types) != 1 || types[0].ID != "vault.token/v1" || types[0].Extends != "" || types[0].Validate == nil {
@@ -155,7 +153,7 @@ func TestStandardIssuesTheRoleThatTheParameterNamesAndTheLeaseEndsOfItself(t *te
 	if len(made) != 1 || tokenOf(lease) != made[0].Token {
 		t.Fatalf("the lease that the host was given is not what Vault made: %d leases", len(made))
 	}
-	if lease.Type != credential.TypeBearer || lease.Revocation != credential.TTLBound {
+	if lease.Type != credential.TypeBearer || lease.Revocation != credential.Explicit {
 		t.Errorf("the lease: %+v", lease)
 	}
 	if audience := r.h.Audience(result); len(audience) != 1 || audience[0] != origin(t, clusterOrigin) {
@@ -211,7 +209,7 @@ func TestStandardIgnoresTheTokenOfTheSettingsAndSignsInWithTheLoginOfTheHost(t *
 }
 
 func TestStandardOffersTheAWSMountsAndIssuesWhateverTheNamedRoleMakes(t *testing.T) {
-	r := newAWSRigFor(t, issuer.Standard)
+	r := newAWSRig(t)
 	requests := len(r.vault.Requests())
 	candidates, err := r.discoverAWS()
 	if err != nil {
@@ -241,7 +239,7 @@ func TestStandardOffersTheAWSMountsAndIssuesWhateverTheNamedRoleMakes(t *testing
 		if last != want {
 			t.Errorf("%s was asked for at %s, not %s", role, last, want)
 		}
-		if lease.Type != credential.TypeAWSCredentials || lease.Revocation != credential.TTLBound {
+		if lease.Type != credential.TypeAWSCredentials || lease.Revocation != credential.Explicit {
 			t.Errorf("%s: %+v", role, lease)
 		}
 		if accessKey, secretKey, session := material(lease); accessKey == "" || secretKey == "" || (role != "iam") != (session != "") {
@@ -252,7 +250,7 @@ func TestStandardOffersTheAWSMountsAndIssuesWhateverTheNamedRoleMakes(t *testing
 }
 
 func TestStandardAWSRefusesWhatARoleCannotTakeAndARoleThatIsNotOne(t *testing.T) {
-	r := newAWSRigFor(t, issuer.Standard)
+	r := newAWSRig(t)
 	for name, parameters := range map[string]map[string]string{
 		"no role":                     nil,
 		"a path":                      {"role": "../sys"},

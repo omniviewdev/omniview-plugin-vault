@@ -2,7 +2,6 @@ package issuer_test
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -22,16 +21,12 @@ const (
 	awsAuditor  = "arn:aws:iam::123456789012:role/audit"
 )
 
-// newAWSRig is the extended profile in front of a fake Vault whose AWS engine has a role of each credential type: an IAM user (whose
-// leases last half an hour), two that assume a role, and one that federates a user.
-func newAWSRig(t *testing.T) *rig {
+// newAWSRig is the standard profile in front of a fake Vault whose AWS engine has a role of each credential type: an IAM user (whose
+// leases last half an hour), two that assume a role, and one that federates a user. It is mounted on the host that the options choose
+// (by default the one that negotiated the revocation handle).
+func newAWSRig(t *testing.T, host ...rigOption) *rig {
 	t.Helper()
-	return newAWSRigFor(t, issuer.Extended)
-}
-
-func newAWSRigFor(t *testing.T, profile issuer.Profile) *rig {
-	t.Helper()
-	r := newRig(t, profile)
+	r := newRig(t, issuer.Standard, host...)
 	r.vault.MountAWS(awsMount, 30*time.Minute)
 	r.vault.SetAWSRole(awsMount, "iam", vaulttest.AWSRole{CredentialType: "iam_user"})
 	r.vault.SetAWSRole(awsMount, "deploy", vaulttest.AWSRole{CredentialType: "assumed_role", RoleARNs: []string{awsDeployer}, DefaultSTSTTL: time.Hour, MaxSTSTTL: 2 * time.Hour})
@@ -59,7 +54,24 @@ func (r *rig) issueAWS(key string, attempt credentialtest.Attempt) (credentialte
 	return result, lease, err
 }
 
-// assertNoAWSKeys fails if the log holds what Vault made, or the token that the plugin signs in with.
+// issueAWSRole issues the credentials of a role of the engine, which the parameter of that name carries.
+func (r *rig) issueAWSRole(role string, attempt credentialtest.Attempt) (credentialtest.IssuerResult, credential.Lease, error) {
+	r.t.Helper()
+	parameters := map[string]string{"role": role}
+	for name, value := range attempt.Parameters {
+		parameters[name] = value
+	}
+	attempt.Parameters = parameters
+	return r.issueAWS(awsMount, attempt)
+}
+
+// renewAWS renews a lease of the AWS issuer through the SDK's transports, with the login that the host gives a renewal as it gives an issue.
+func (r *rig) renewAWS(result credentialtest.IssuerResult, attempt credentialtest.Attempt) (credentialtest.IssuerResult, credential.Lease, error) {
+	r.t.Helper()
+	return r.renew(result, attempt)
+}
+
+// assertNoAWSKeys fails if the log holds what Vault made, or the token that the plugin signs in with, or the ID of a lease.
 func (r *rig) assertNoAWSKeys() {
 	r.t.Helper()
 	logged := r.log.text()
@@ -71,6 +83,11 @@ func (r *rig) assertNoAWSKeys() {
 			if secret != "" && strings.Contains(logged, secret) {
 				r.t.Error("the log holds a credential that Vault made")
 			}
+		}
+	}
+	for _, lease := range r.vault.Leases() {
+		if strings.Contains(logged, lease.ID) {
+			r.t.Error("the log holds the ID of a lease")
 		}
 	}
 }
@@ -90,16 +107,16 @@ func material(lease credential.Lease) (accessKey, secretKey, session string) {
 	return string(lease.Material["access_key_id"]), string(lease.Material["secret_access_key"]), string(lease.Material["session_token"])
 }
 
-func TestOnlyTheExtendedProfileDeclaresAWS(t *testing.T) {
+func TestOnlyTheStandardProfileDeclaresAWSAndItRevokes(t *testing.T) {
 	basic := issuer.All(issuer.Deps{}, issuer.Basic)
 	if len(basic) != 1 || basic[0].ID != issuer.KubernetesID {
 		t.Errorf("a host that does not take the AWS type refuses a plugin that declares it, so the basic profile does not: %d issuers", len(basic))
 	}
-	extended := issuer.All(issuer.Deps{}, issuer.Extended)
-	if len(extended) != 2 {
-		t.Fatalf("the extended profile declares %d issuers", len(extended))
+	standard := issuer.All(issuer.Deps{}, issuer.Standard)
+	if len(standard) != 2 {
+		t.Fatalf("the standard profile declares %d issuers", len(standard))
 	}
-	aws := extended[1]
+	aws := standard[1]
 	var names []string
 	for _, p := range aws.Parameters {
 		names = append(names, p.Name)
@@ -108,41 +125,15 @@ func TestOnlyTheExtendedProfileDeclaresAWS(t *testing.T) {
 		}
 	}
 	if aws.ID != "aws" || aws.Produces != credential.TypeAWSCredentials || aws.Revocation != credential.Explicit ||
-		aws.Discover == nil || aws.Issue == nil || aws.Renew == nil || aws.Revoke == nil || !slices.Equal(names, []string{"ttl", "role_arn", "role_session_name"}) {
+		aws.Discover == nil || aws.Issue == nil || aws.Renew == nil || aws.Revoke == nil || aws.Observe != nil || !slices.Equal(names, []string{"role", "role_arn", "role_session_name"}) {
 		t.Errorf("the AWS issuer: %+v", aws)
 	}
 }
 
-func TestAWSOffersEachRoleAtThePathItsCredentialTypeUses(t *testing.T) {
-	r := newAWSRig(t)
-	candidates, err := r.discoverAWS()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"aws/creds/iam", "aws/sts/deploy", "aws/sts/either", "aws/sts/federate"}; !slices.Equal(keys(candidates), want) {
-		t.Fatalf("candidates:\n got %q\nwant %q", keys(candidates), want)
-	}
-	labels := map[string]string{}
-	for _, c := range candidates {
-		labels[c.Key] = c.Metadata.IdentityLabel
-		if c.Metadata.Type != credential.TypeAWSCredentials || !strings.Contains(c.Metadata.Provenance, r.vault.URL()) || len(c.Metadata.TargetClaims) != 0 {
-			t.Errorf("%s: %+v", c.Key, c.Metadata)
-		}
-	}
-	for key, label := range map[string]string{
-		"aws/creds/iam":    "iam (aws): access key of an IAM user",
-		"aws/sts/deploy":   "deploy (aws): STS credentials for the role " + awsDeployer,
-		"aws/sts/either":   "either (aws): STS credentials for a role that is assumed",
-		"aws/sts/federate": "federate (aws): STS credentials of a federated user",
-	} {
-		if labels[key] != label {
-			t.Errorf("%s is labelled %q, want %q", key, labels[key], label)
-		}
-	}
-
-	// No mount is configured by default: the issuer has nothing to offer, and asks Vault for nothing.
-	none := newRig(t, issuer.Extended)
-	if candidates, err = none.discoverAWS(); err != nil || len(candidates) != 0 {
+func TestAWSOffersNothingWhenNoMountIsConfiguredAndAsksVaultNothing(t *testing.T) {
+	none := newRig(t, issuer.Standard)
+	candidates, err := none.discoverAWS()
+	if err != nil || len(candidates) != 0 {
 		t.Errorf("without a mount: %q, %v", keys(candidates), err)
 	}
 	if n := len(none.vault.Requests()); n != 0 {
@@ -150,86 +141,119 @@ func TestAWSOffersEachRoleAtThePathItsCredentialTypeUses(t *testing.T) {
 	}
 }
 
-func TestSTSCredentialsAreAskedForWithinTheCapAndAreNotRevoked(t *testing.T) {
-	r := newAWSRig(t)
-	result, lease, err := r.issueAWS("aws/sts/deploy", credentialtest.Attempt{MaxTTL: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	made := r.vault.AWSIssued()
-	if len(made) != 1 {
-		t.Fatalf("Vault made %d credentials", len(made))
-	}
-	accessKey, secretKey, session := material(lease)
-	if accessKey != made[0].AccessKey || secretKey != made[0].SecretKey || session != made[0].SessionToken || session == "" {
-		t.Error("the lease does not hold what Vault made")
-	}
-	if want := r.clock.Now().Add(3599 * time.Second); !expiryOf(t, lease).Equal(want) {
-		t.Errorf("expires %v, want %v: the role's hour, within a cap of an hour", expiryOf(t, lease), want)
-	}
-	if lease.Renewable {
-		t.Error("STS credentials cannot be renewed")
-	}
-	if ttl := fmt.Sprint(r.vault.Requests()[len(r.vault.Requests())-1].Body["ttl"]); ttl != "3599" {
-		t.Errorf("the life asked for is %v", ttl)
-	}
+func TestSTSCredentialsAreAskedForWithinTheCapAndAreStatedUnrevocable(t *testing.T) {
+	onEachHost(t, func(t *testing.T, host ...rigOption) {
+		r := newAWSRig(t, host...)
+		result, lease, err := r.issueAWSRole("deploy", credentialtest.Attempt{MaxTTL: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		made := r.vault.AWSIssued()
+		if len(made) != 1 {
+			t.Fatalf("Vault made %d credentials", len(made))
+		}
+		accessKey, secretKey, session := material(lease)
+		if accessKey != made[0].AccessKey || secretKey != made[0].SecretKey || session != made[0].SessionToken || session == "" {
+			t.Error("the lease does not hold what Vault made")
+		}
+		if want := r.clock.Now().Add(3599 * time.Second); !expiryOf(t, lease).Equal(want) {
+			t.Errorf("expires %v, want %v: the role's hour, within a cap of an hour", expiryOf(t, lease), want)
+		}
+		if lease.Renewable {
+			t.Error("STS credentials cannot be renewed")
+		}
+		if ttl := fmt.Sprint(r.vault.Requests()[len(r.vault.Requests())-1].Body["ttl"]); ttl != "3599" {
+			t.Errorf("the life asked for is %v", ttl)
+		}
 
-	// Vault leases them, but revoking the lease would not end them (AWS does): the issuer does not ask, and says that it cannot tell.
-	observed, err := r.h.Revoke(t.Context(), result)
-	if err != nil || observed.Outcome != credential.ObservationUnknown {
-		t.Fatalf("Revoke = %+v, %v", observed, err)
-	}
-	if n := r.vault.Count("PUT", "sys/leases/revoke"); n != 0 {
-		t.Errorf("Vault was asked to revoke %d times", n)
-	}
-	r.assertNoAWSKeys()
+		// Vault leases them, but revoking the lease would not end them (AWS does): the issuer states them unrevocable, with no handle and no
+		// state to revoke them by, and a host that negotiated the handle says that the revocation is unknown without calling the issuer.
+		// A host that did not is given neither the handle nor the statement, and no state; were it to ask the issuer all the same, the issuer
+		// says that it cannot tell, and does not ask Vault.
+		if given := r.latest(); len(given.state) != 0 || len(given.handle) != 0 || !given.unrevocable {
+			t.Errorf("STS credentials were given a state of %d bytes or a handle of %d bytes, or were not stated unrevocable (%v)", len(given.state), len(given.handle), given.unrevocable)
+		}
+		if r.h.Unrevocable(result) != r.handles || len(r.h.RevocationHandle(result)) != 0 {
+			t.Errorf("the host was told that the lease is unrevocable: %v, and was given a handle of %d bytes", r.h.Unrevocable(result), len(r.h.RevocationHandle(result)))
+		}
+		observed, err := r.h.Revoke(t.Context(), result)
+		if got := revocation(observed, err); got != "unknown" {
+			t.Fatalf("Revoke = %+v, %v: the host sees %q", observed, err, got)
+		}
+		calls := r.revokeCalls()
+		switch {
+		case r.handles && len(calls) != 0:
+			t.Errorf("the issuer was called %d times for a lease that is unrevocable, which a host that negotiated the handle settles without a call", len(calls))
+		case !r.handles && (len(calls) != 1 || len(calls[0].handle) != 0 || len(calls[0].state) != 0):
+			t.Errorf("a host built before the handle has nothing to name the lease by, and asks all the same: %d calls %+v", len(calls), calls)
+		}
+		if n := r.vault.Count("PUT", "sys/leases/revoke"); n != 0 {
+			t.Errorf("Vault was asked to revoke %d times", n)
+		}
+		r.assertNoAWSKeys()
+	})
 }
 
 func TestAnIAMUsersKeyIsLeasedRenewedAndRevoked(t *testing.T) {
-	r := newAWSRig(t)
-	result, lease, err := r.issueAWS("aws/creds/iam", credentialtest.Attempt{MaxTTL: time.Hour})
-	if err != nil || !lease.Renewable {
-		t.Fatal(lease.Renewable, err)
-	}
-	made := r.vault.AWSIssued()
-	accessKey, secretKey, session := material(lease)
-	if len(made) != 1 || accessKey != made[0].AccessKey || secretKey != made[0].SecretKey || session != "" {
-		t.Fatalf("the lease holds %q and a session token %q; Vault made %+v: an IAM user's key has no session token", accessKey, session, made)
-	}
-	if want := r.clock.Now().Add(30 * time.Minute); !expiryOf(t, lease).Equal(want) {
-		t.Errorf("expires %v, want %v: the engine's lease", expiryOf(t, lease), want)
-	}
-	if body := r.vault.Requests()[len(r.vault.Requests())-1].Body; len(body) != 0 {
-		t.Errorf("nothing is asked of an IAM user's key but the role: %v", body)
-	}
+	onEachHost(t, func(t *testing.T, host ...rigOption) {
+		r := newAWSRig(t, host...)
+		result, lease, err := r.issueAWSRole("iam", credentialtest.Attempt{MaxTTL: time.Hour})
+		if err != nil || !lease.Renewable {
+			t.Fatal(lease.Renewable, err)
+		}
+		made := r.vault.AWSIssued()
+		accessKey, secretKey, session := material(lease)
+		if len(made) != 1 || accessKey != made[0].AccessKey || secretKey != made[0].SecretKey || session != "" {
+			t.Fatalf("the lease holds %q and a session token %q; Vault made %+v: an IAM user's key has no session token", accessKey, session, made)
+		}
+		if want := r.clock.Now().Add(30 * time.Minute); !expiryOf(t, lease).Equal(want) {
+			t.Errorf("expires %v, want %v: the engine's lease", expiryOf(t, lease), want)
+		}
+		if body := r.vault.Requests()[len(r.vault.Requests())-1].Body; len(body) != 0 {
+			t.Errorf("nothing is asked of an IAM user's key but the role: %v", body)
+		}
+		// The host holds a handle to revoke it by if it negotiated the handle, and none if it did not; the lease is not unrevocable.
+		if r.h.Unrevocable(result) || (r.handles && len(r.h.RevocationHandle(result)) == 0) || (!r.handles && len(r.h.RevocationHandle(result)) != 0) {
+			t.Errorf("the host holds a handle of %d bytes and was told that the lease is unrevocable: %v", len(r.h.RevocationHandle(result)), r.h.Unrevocable(result))
+		}
 
-	r.h.Advance(10 * time.Minute)
-	var renewed credential.Lease
-	again, err := r.h.Renew(t.Context(), result, credentialtest.Attempt{MaxTTL: time.Hour, Lease: &renewed})
-	t.Cleanup(renewed.Wipe)
-	if err != nil || again.Revision <= result.Revision {
-		t.Fatalf("a renewal: %+v, %v", again, err)
-	}
-	if renewedKey, renewedSecret, _ := material(renewed); renewedKey != accessKey || renewedSecret != secretKey {
-		t.Error("renewing a lease does not change the key")
-	}
-	if want := r.clock.Now().Add(3599 * time.Second); !expiryOf(t, renewed).Equal(want) {
-		t.Errorf("renewed to %v, want %v", expiryOf(t, renewed), want)
-	}
+		r.h.Advance(10 * time.Minute)
+		again, renewed, err := r.renewAWS(result, credentialtest.Attempt{MaxTTL: time.Hour})
+		if err != nil || again.Revision <= result.Revision {
+			t.Fatalf("a renewal: %+v, %v", again, err)
+		}
+		if renewedKey, renewedSecret, _ := material(renewed); renewedKey != accessKey || renewedSecret != secretKey {
+			t.Error("renewing a lease does not change the key")
+		}
+		if want := r.clock.Now().Add(3599 * time.Second); !expiryOf(t, renewed).Equal(want) {
+			t.Errorf("renewed to %v, want %v", expiryOf(t, renewed), want)
+		}
+		// A renewal states how the lease is revoked again, and what it states replaces the earlier statement.
+		if r.handles && (len(r.h.RevocationHandle(again)) == 0 || !slices.Equal(r.h.RevocationHandle(again), r.handle()) || r.h.Unrevocable(again)) {
+			t.Errorf("the host holds a handle of %d bytes after the renewal, which is not the one that the issuer gave", len(r.h.RevocationHandle(again)))
+		}
 
-	observed, err := r.h.Revoke(t.Context(), again)
-	if err != nil || observed.Outcome != credential.ObservationRevoked {
-		t.Fatalf("Revoke = %+v, %v", observed, err)
-	}
-	if leases := r.vault.Leases(); len(leases) != 1 || !leases[0].Revoked || leases[0].Renewals != 1 {
-		t.Errorf("leases: %+v", leases)
-	}
-	r.assertNoAWSKeys()
+		// The host revokes the renewed lease as it holds it: by the handle that came with the renewal, or by the state that came with it.
+		// Vault deletes the IAM user.
+		observed, err := r.h.Revoke(t.Context(), again)
+		if got := revocation(observed, err); got != "revoked" {
+			t.Fatalf("Revoke = %+v, %v: the host sees %q", observed, err, got)
+		}
+		if calls := r.revokeCalls(); len(calls) != 1 {
+			t.Fatalf("the issuer was sent %d revocations", len(calls))
+		} else {
+			r.assertNamedAsThisHostDoes(calls[0])
+		}
+		if leases := r.vault.Leases(); len(leases) != 1 || !leases[0].Revoked || leases[0].Renewals != 1 {
+			t.Errorf("leases: %+v", leases)
+		}
+		r.assertNoAWSKeys()
+	})
 }
 
 func TestAnEngineLeaseThatOutlastsTheCapIsRefusedAndRevokedNotLeftToExpire(t *testing.T) {
 	r := newAWSRig(t)
-	_, _, err := r.issueAWS("aws/creds/iam", credentialtest.Attempt{MaxTTL: 10 * time.Minute})
+	_, _, err := r.issueAWSRole("iam", credentialtest.Attempt{MaxTTL: 10 * time.Minute})
 	if got := seen(err); got != "refused for good" {
 		t.Fatalf("the host sees %q (%v): the engine's lease is 30 minutes and the cap is 10", got, err)
 	}
@@ -241,14 +265,8 @@ func TestAnEngineLeaseThatOutlastsTheCapIsRefusedAndRevokedNotLeftToExpire(t *te
 
 func TestACapSTSCannotMeetIsRefusedBeforeVaultIsAsked(t *testing.T) {
 	r := newAWSRig(t)
-	for name, attempt := range map[string]credentialtest.Attempt{
-		"a cap under fifteen minutes":   {MaxTTL: 14 * time.Minute},
-		"a life under fifteen minutes":  {MaxTTL: time.Hour, Parameters: map[string]string{"ttl": "10m"}},
-		"a life that is not a duration": {MaxTTL: time.Hour, Parameters: map[string]string{"ttl": "soon"}},
-	} {
-		if _, _, err := r.issueAWS("aws/sts/deploy", attempt); seen(err) != "refused for good" {
-			t.Errorf("%s: the host sees %q (%v)", name, seen(err), err)
-		}
+	if _, _, err := r.issueAWSRole("deploy", credentialtest.Attempt{MaxTTL: 14 * time.Minute}); seen(err) != "refused for good" {
+		t.Errorf("a cap under fifteen minutes: the host sees %q (%v)", seen(err), err)
 	}
 	if n := awsRequests(r, "sts"); n != 0 {
 		t.Errorf("Vault was asked %d times", n)
@@ -259,10 +277,10 @@ func TestTheParametersOfAWSAreValuesOfTheirKindAndApplyToSTS(t *testing.T) {
 	r := newAWSRig(t)
 	// A role that allows two roles to be assumed needs to be told which; Vault refuses a request that does not, and the one that
 	// names a role that it does not allow.
-	if _, _, err := r.issueAWS("aws/sts/either", credentialtest.Attempt{MaxTTL: time.Hour}); seen(err) != "refused for good" {
+	if _, _, err := r.issueAWSRole("either", credentialtest.Attempt{MaxTTL: time.Hour}); seen(err) != "refused for good" {
 		t.Errorf("no role to assume: the host sees %q (%v)", seen(err), err)
 	}
-	_, lease, err := r.issueAWS("aws/sts/either", credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role_arn": awsAuditor, "role_session_name": "ci-run_1"}})
+	_, lease, err := r.issueAWSRole("either", credentialtest.Attempt{MaxTTL: time.Hour, Parameters: map[string]string{"role_arn": awsAuditor, "role_session_name": "ci-run_1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,18 +297,18 @@ func TestTheParametersOfAWSAreValuesOfTheirKindAndApplyToSTS(t *testing.T) {
 
 	before := awsRequests(r, "sts") + awsRequests(r, "creds")
 	for name, refused := range map[string]struct {
-		key        string
+		role       string
 		parameters map[string]string
 	}{
-		"a role that is not an ARN":             {"aws/sts/either", map[string]string{"role_arn": "deploy"}},
-		"a session name with a space":           {"aws/sts/either", map[string]string{"role_session_name": "has space"}},
-		"a session name of one character":       {"aws/sts/either", map[string]string{"role_session_name": "x"}},
-		"a session name beyond 64 bytes":        {"aws/sts/either", map[string]string{"role_session_name": strings.Repeat("a", 65)}},
-		"a role that Vault does not allow":      {"aws/sts/either", map[string]string{"role_arn": "arn:aws:iam::123456789012:role/other"}},
-		"a life asked of an IAM user's key":     {"aws/creds/iam", map[string]string{"ttl": "20m"}},
-		"a role to assume asked of an IAM user": {"aws/creds/iam", map[string]string{"role_arn": awsDeployer}},
+		"a role that is not an ARN":             {"either", map[string]string{"role_arn": "deploy"}},
+		"a session name with a space":           {"either", map[string]string{"role_session_name": "has space"}},
+		"a session name of one character":       {"either", map[string]string{"role_session_name": "x"}},
+		"a session name beyond 64 bytes":        {"either", map[string]string{"role_session_name": strings.Repeat("a", 65)}},
+		"a role that Vault does not allow":      {"either", map[string]string{"role_arn": "arn:aws:iam::123456789012:role/other"}},
+		"a life, which no parameter of it sets": {"iam", map[string]string{"ttl": "20m"}},
+		"a role to assume asked of an IAM user": {"iam", map[string]string{"role_arn": awsDeployer}},
 	} {
-		if _, _, err = r.issueAWS(refused.key, credentialtest.Attempt{MaxTTL: time.Hour, Parameters: refused.parameters}); seen(err) != "refused for good" {
+		if _, _, err = r.issueAWSRole(refused.role, credentialtest.Attempt{MaxTTL: time.Hour, Parameters: refused.parameters}); seen(err) != "refused for good" {
 			t.Errorf("%s: the host sees %q (%v)", name, seen(err), err)
 		}
 	}
@@ -305,12 +323,6 @@ func TestAWSFailuresReachTheHostAsTheClassOfTheirCause(t *testing.T) {
 		arrange func(r *rig)
 		want    string
 	}{
-		"no token":      {func(r *rig) { _ = os.WriteFile(r.tokenFile, nil, 0o600) }, "sign-in required"},
-		"unknown token": {func(r *rig) { _ = os.WriteFile(r.tokenFile, []byte("hvs.expired"), 0o600) }, "sign-in required"},
-		"a policy that does not allow": {func(r *rig) {
-			r.vault.Token("hvs.narrow", "aws/roles")
-			_ = os.WriteFile(r.tokenFile, []byte("hvs.narrow"), 0o600)
-		}, "access required"},
 		"AWS failing (Vault cannot reach it)": {func(r *rig) { r.vault.Fail("aws/sts", 500, 0, "failed to get a session") }, "unavailable"},
 		"a sealed vault":                      {func(r *rig) { r.vault.Fail("aws/sts", 503, 0, "Vault is sealed") }, "unavailable"},
 		"a role that was deleted":             {func(r *rig) { r.vault.DeleteAWSRole(awsMount, "deploy") }, "not configured"},
@@ -330,7 +342,9 @@ func TestAWSFailuresReachTheHostAsTheClassOfTheirCause(t *testing.T) {
 		}
 		tc.arrange(r)
 		var lease credential.Lease
-		_, err := r.h.Issue(t.Context(), issuer.AWSID, "aws/sts/deploy", credentialtest.Attempt{MaxTTL: time.Hour, Lease: &lease})
+		_, err := r.h.Issue(t.Context(), issuer.AWSID, awsMount, credentialtest.Attempt{
+			Inputs: r.login(), MaxTTL: time.Hour, Parameters: map[string]string{"role": "deploy"}, Lease: &lease,
+		})
 		lease.Wipe()
 		if got := seen(err); got != tc.want {
 			t.Errorf("%s: the host sees %q (%v), want %q", name, got, err, tc.want)
@@ -342,49 +356,23 @@ func TestAWSFailuresReachTheHostAsTheClassOfTheirCause(t *testing.T) {
 func TestAnAnswerWithNoKeyRevokesTheLeaseItNames(t *testing.T) {
 	r := newAWSRig(t)
 	r.vault.Answer("aws/creds", 200, 1, `{"lease_id":"aws/creds/iam/abc","lease_duration":1800,"renewable":true,"data":{"access_key":"AKIAX"}}`)
-	if _, _, err := r.issueAWS("aws/creds/iam", credentialtest.Attempt{MaxTTL: time.Hour}); seen(err) != "refused for good: invalid answer" {
+	if _, _, err := r.issueAWSRole("iam", credentialtest.Attempt{MaxTTL: time.Hour}); seen(err) != "refused for good: invalid answer" {
 		t.Fatalf("the host sees %q (%v)", seen(err), err)
 	}
-	var revoked []string
-	for _, request := range r.vault.Requests() {
-		if request.Path == "sys/leases/revoke" {
-			revoked = append(revoked, request.Body["lease_id"].(string))
-		}
-	}
-	if !slices.Equal(revoked, []string{"aws/creds/iam/abc"}) {
-		t.Errorf("revoked %q", revoked)
-	}
-}
-
-func TestTheFailuresOfRevokingAnAWSLeaseReachTheHostAsTheClassOfTheirCause(t *testing.T) {
-	for name, tc := range map[string]struct {
-		arrange func(r *rig)
-		want    string
-	}{
-		"a failure of Vault":   {func(r *rig) { r.vault.Fail("sys/leases/revoke", 500, 0, "boom") }, "unavailable"},
-		"a vault that is down": {func(r *rig) { r.set(func(s *config.Settings) { s.Address = "https://127.0.0.1:1" }) }, "unavailable"},
-		"no token":             {func(r *rig) { _ = os.WriteFile(r.tokenFile, nil, 0o600) }, "sign-in required"},
-	} {
-		r := newAWSRig(t)
-		result, _, err := r.issueAWS("aws/creds/iam", credentialtest.Attempt{MaxTTL: time.Hour})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tc.arrange(r)
-		if _, err = r.h.Revoke(t.Context(), result); seen(err) != tc.want {
-			t.Errorf("%s: the host sees %q (%v), want %q", name, seen(err), err, tc.want)
-		}
+	if got := r.revocations(); !slices.Equal(got, []string{"aws/creds/iam/abc"}) {
+		t.Errorf("revoked %q", got)
 	}
 }
 
 func TestAWSKeysThatWereNotOfferedAreRefusedBeforeVaultIsAsked(t *testing.T) {
 	r := newAWSRig(t)
 	aws := r.issuers[1]
+	// A candidate is a mount, and is put into the path of a request that is made with the login's token: only the path of a mount is one,
+	// and the plugin refuses what is not before it reads the login.
 	for _, key := range []string{
-		"", "iam", "aws/creds", "aws/creds/", "aws/sts/", "aws/creds/../roles/iam", "aws/sts/../creds/iam", "../sys/creds/iam", "aws/../sys/creds/iam",
-		"aws/creds/a/b", "aws/creds/iam?x=1", "aws/creds/iam#x", "aws/other/iam", "aws//creds/iam", "aws/creds/-iam", "aws/creds/ia m",
+		"", "aws/", "/aws", "aws//", "../sys", "aws/../sys", "aws/./x", "aws/ x", "aws?x=1", "aws#x", "aws\n",
 	} {
-		_, err := aws.Issue(t.Context(), credential.IssueRequest{CandidateKey: key, MaxTTL: time.Hour})
+		_, err := aws.Issue(t.Context(), credential.IssueRequest{CandidateKey: key, MaxTTL: time.Hour, Parameters: map[string]string{"role": "iam"}})
 		if got := seen(err); got != "not configured" {
 			t.Errorf("%q: the host sees %q (%v), want %q", key, got, err, "not configured")
 		}

@@ -2,15 +2,12 @@ module github.com/omniviewdev/omniview-plugin-vault
 
 go 1.27.0
 
-// TEMPORARY: swap for plugin-sdk v0.54.0 (settings layout) once released, then delete this replace.
-replace github.com/omniviewdev/plugin-sdk => /Users/joshuapare/Repos/omniviewdev/worktrees/wip-settings-s1b
-
 replace google.golang.org/grpc => github.com/omniviewdev/grpc-go v1.85.1-0.20261107225428-6ba964c95af2
 
 require (
 	github.com/hashicorp/go-cleanhttp v0.5.2
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/omniviewdev/plugin-sdk v0.33.0
+	github.com/omniviewdev/plugin-sdk v0.54.0
 	google.golang.org/grpc v1.85.0
 )
 

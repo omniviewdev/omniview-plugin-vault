@@ -92,11 +92,40 @@ var (
 // ValidNamespace says whether the text is a Kubernetes namespace name (a DNS label of at most 63 characters).
 func ValidNamespace(name string) bool { return len(name) <= 63 && dnsLabel.MatchString(name) }
 
+const (
+	groupServer      = "server"
+	groupEngines     = "engines"
+	groupKubernetes  = "kubernetes"
+	groupDevelopment = "development"
+)
+
+var (
+	no         = false
+	minSeconds = float64(minTimeout)
+	maxSeconds = float64(maxTimeout)
+)
+
+// Pages are the plugin's settings page, for the SDK: one page whose settings are grouped by what they configure.
+func Pages() []settings.Category {
+	page := settings.NewCategory("plugin", "Vault", Declarations()...)
+	page.Description = "Where Vault is, which secrets engines to use, and how the plugin signs in."
+	page.Groups = []settings.Group{
+		{ID: groupServer, Label: "Server", Description: "The Vault server the plugin talks to."},
+		{ID: groupEngines, Label: "Secrets Engines", Description: "Where Vault mounts the engines that the plugin makes credentials from."},
+		{ID: groupKubernetes, Label: "Kubernetes", Description: "How tokens from the Kubernetes secrets engine are tied to clusters."},
+		{ID: groupDevelopment, Label: "Development", Description: "Sign-in for development, until the host gives the plugin a credential for Vault."},
+	}
+	for i := range page.Groups {
+		page.Groups[i].Order = int32(i + 1)
+	}
+	return []settings.Category{page}
+}
+
 // Declarations are the plugin's settings, for the SDK.
 func Declarations() []settings.Setting {
 	return []settings.Setting{
 		{
-			ID: SettingAddress, Label: "Vault address",
+			ID: SettingAddress, Label: "Address", Group: groupServer, Placeholder: DefaultAddress, Display: settings.DisplayMono, Keywords: []string{"url", "host"},
 			Description: "The URL of the Vault server, such as https://vault.example.com:8200. When it is empty the plugin uses the VAULT_ADDR environment variable of Omniview, and then " + DefaultAddress + ". A server that is not on the loopback interface must use https.",
 			Type:        settings.Text, Default: "",
 			Validator: func(value any) settings.ValidationResult {
@@ -112,19 +141,20 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingCACert, Label: "Vault certificate authority",
+			ID: SettingCACert, Label: "CA certificate", Group: groupServer, Keywords: []string{"tls", "ca", "pem"},
 			Description: "A PEM file with the certificate authorities that sign the certificate of the Vault server. When it is empty the plugin uses the VAULT_CACERT environment variable of Omniview, and then the system's authorities. The certificate is always verified.",
 			Type:        settings.Text, Default: "",
 			FileSelection: &settings.SettingFileSelection{Enabled: true, AllowFolders: false, Multiple: false, Extensions: []string{"pem", "crt", "cer"}},
 		},
 		{
-			ID: SettingTokenFile, Label: "Vault token file (development only)",
+			ID: SettingTokenFile, Label: "Token file", Group: groupDevelopment, Advanced: true, Display: settings.DisplayMono,
 			Description: "A file that holds the Vault token the plugin signs in with. This is a development setting: until the host can give the plugin a credential for Vault, the plugin needs a token of its own, and it never stores or shows it. The token needs the policy in the plugin's README.",
 			Type:        settings.Text, Default: "", DevOnly: true,
 			FileSelection: &settings.SettingFileSelection{Enabled: true, AllowFolders: false, Multiple: false},
 		},
 		{
-			ID: SettingTokenEnv, Label: "Vault token environment variable (development only)",
+			ID: SettingTokenEnv, Label: "Token variable", Group: groupDevelopment, Advanced: true, Display: settings.DisplayMono,
+			EnabledWhen: &settings.Condition{Setting: SettingTokenFile, Truthy: &no}, DisabledReason: "A token file is set, so the environment variable is not read.",
 			Description: "The environment variable of Omniview that holds the Vault token, read when no token file is set. This is a development setting; it is empty to read none.",
 			Type:        settings.Text, Default: DefaultTokenEnv, DevOnly: true,
 			Validator: func(value any) settings.ValidationResult {
@@ -137,12 +167,12 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingVaultNamespace, Label: "Vault namespace",
+			ID: SettingVaultNamespace, Label: "Namespace", Group: groupServer, Placeholder: "admin", Keywords: []string{"enterprise", "hcp"},
 			Description: "The Vault namespace to work in (Vault Enterprise and HCP Vault). Leave it empty for none.",
 			Type:        settings.Text, Default: "",
 		},
 		{
-			ID: SettingMounts, Label: "Kubernetes secrets engine mounts",
+			ID: SettingMounts, Label: "Kubernetes mounts", Group: groupEngines, Display: settings.DisplayList, Placeholder: DefaultMount,
 			Description: "The paths where Vault's Kubernetes secrets engine is mounted. The plugin offers the roles of each to make service account tokens from.",
 			Type:        settings.Text, Default: []string{DefaultMount},
 			Validator: func(value any) settings.ValidationResult {
@@ -155,7 +185,7 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingAWSMounts, Label: "AWS secrets engine mounts",
+			ID: SettingAWSMounts, Label: "AWS mounts", Group: groupEngines, Display: settings.DisplayList, Placeholder: "aws",
 			Description: "The paths where Vault's AWS secrets engine is mounted, such as aws. The plugin offers the roles of each to make AWS credentials from (an IAM user's access key, or STS credentials). None by default. Only a host that takes the AWS credential type serves them.",
 			Type:        settings.Text, Default: []string{},
 			Validator: func(value any) settings.ValidationResult {
@@ -168,7 +198,7 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingKubernetesAudience, Label: "Kubernetes cluster addresses",
+			ID: SettingKubernetesAudience, Label: "Cluster addresses", Group: groupKubernetes, Display: settings.DisplayList, Placeholder: "kubernetes=https://api.example.com:6443",
 			Description: "For a Kubernetes secrets engine mount, the address at which your kubeconfig reaches the cluster that the engine is attached to, written mount=origin, such as kubernetes=https://api.example.com:6443 (scheme, host and port, no path). " +
 				"The plugin tells Omniview that the tokens of the mount are for that address, and Omniview then refuses to serve them to a connection that points anywhere else. " +
 				"A mount with no entry uses the address that its engine itself reaches the cluster at (kubernetes_host), if clients elsewhere would use that address too, and otherwise says nothing: Omniview then pins the first address that the Kubernetes plugin reports.",
@@ -192,7 +222,7 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingKubernetesNamespace, Label: "Kubernetes namespace",
+			ID: SettingKubernetesNamespace, Label: "Namespace", Group: groupKubernetes, Display: settings.DisplayMono,
 			Description: "The namespace of the cluster to make service accounts in, when a Vault role allows more than one namespace and the request does not name one.",
 			Type:        settings.Text, Default: DefaultKubernetesNamespace,
 			Validator: func(value any) settings.ValidationResult {
@@ -205,7 +235,7 @@ func Declarations() []settings.Setting {
 			},
 		},
 		{
-			ID: SettingRequestTimeout, Label: "Request timeout (seconds)",
+			ID: SettingRequestTimeout, Label: "Request timeout", Group: groupServer, Unit: "s", Min: &minSeconds, Max: &maxSeconds,
 			Description: fmt.Sprintf("How long the plugin waits for each answer of Vault, from %d to %d seconds.", minTimeout, maxTimeout),
 			Type:        settings.Integer, Default: int(vault.DefaultTimeout / time.Second),
 			Validator: func(value any) settings.ValidationResult {

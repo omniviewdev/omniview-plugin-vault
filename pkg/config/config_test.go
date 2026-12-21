@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,12 +136,8 @@ func TestTheAddressAndTheAuthorityFallBackToTheEnvironmentThenToTheDefault(t *te
 // provider is the SDK's settings provider with the plugin's declarations, as the SDK makes it for a plugin.
 func provider(t *testing.T) pluginsettings.Provider {
 	t.Helper()
-	declared := map[string]pluginsettings.Setting{}
-	for _, setting := range config.Declarations() {
-		declared[setting.ID] = setting
-	}
 	return pluginsettings.NewProvider(pluginsettings.ProviderOpts{
-		PluginID: "vault", PluginSettings: []pluginsettings.Category{{ID: "plugin", Label: "Vault", Settings: declared}},
+		PluginID: "vault", PluginSettings: config.Pages(),
 	})
 }
 
@@ -204,5 +201,33 @@ func TestTokenSettingsAreForDevelopmentAndNothingIsMarkedSensitiveBecauseNoneHol
 		if setting.Type == pluginsettings.Password {
 			t.Errorf("%s asks for a password: a setting never holds the token", setting.ID)
 		}
+	}
+}
+
+func TestPagesGroupEverySettingAndKeepTheDevelopmentOnesAdvanced(t *testing.T) {
+	pages := config.Pages()
+	if len(pages) != 1 || pages[0].ID != "plugin" {
+		t.Fatalf("pages: %+v", pages)
+	}
+	if err := pluginsettings.ValidateCategories(pages); err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string]bool{}
+	for _, g := range pages[0].Groups {
+		groups[g.ID] = true
+	}
+	for _, setting := range pages[0].OrderedSettings() {
+		if !groups[setting.Group] {
+			t.Errorf("%s is in group %q, which the page does not declare", setting.ID, setting.Group)
+		}
+		if strings.Contains(setting.Label, "(") {
+			t.Errorf("%s label %q carries a qualifier; use a group", setting.ID, setting.Label)
+		}
+		if setting.Group == "development" && !setting.Advanced {
+			t.Errorf("%s: development settings are advanced", setting.ID)
+		}
+	}
+	if len(pages[0].Settings) != len(config.Declarations()) {
+		t.Errorf("a page holds %d settings, the plugin declares %d", len(pages[0].Settings), len(config.Declarations()))
 	}
 }

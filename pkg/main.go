@@ -26,7 +26,7 @@ func main() {
 		panic(err)
 	}
 
-	plugin := sdk.NewPlugin(sdk.PluginOpts{ID: pluginID, Settings: config.Declarations(), Debug: false})
+	plugin := sdk.NewPlugin(sdk.PluginOpts{ID: pluginID, SettingsPages: config.Pages(), Debug: false})
 	configLog := plugin.Log.Named("config")
 	connector := &config.Connector{
 		Env:  os.Getenv,

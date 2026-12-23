@@ -49,9 +49,9 @@ jobs:
 
       - name: Shell scripts parse
         run: |
-          for script in hack/*.sh; do bash -n "$script"; done
+          for script in hack/*.sh scripts/*.sh; do bash -n "$script"; done
 
-      # The plugin ships for these platforms (hack/package.sh).
+      # The plugin ships for these platforms (scripts/release.sh).
       - name: Build for every platform
         run: |
           for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do

@@ -126,4 +126,6 @@ Not run in a host: the revocation, which is what the host's revocation release a
 make package        # dist/vault-<os>_<arch>.tar.gz for the platforms of the marketplace
 ```
 
-Each archive holds `plugin.yaml`, `README.md` and `bin/plugin`.
+`scripts/release.sh <version> [platform...]` builds the platforms and packs them with `ov plugin pack` of the SDK the plugin is built with (`tools/ov`). The platforms must include this machine's: `ov` runs that binary to read what the plugin registers. It publishes nothing.
+
+Each archive holds `plugin.yaml`, `contract.json` (what the plugin uses of the SDK), `README.md`, `LICENSE`, `assets/icon.svg` and `bin/plugin`.

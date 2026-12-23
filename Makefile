@@ -21,7 +21,7 @@ check: vet test
 
 # One archive per platform, as the marketplace takes them.
 package:
-	hack/package.sh $(VERSION)
+	scripts/release.sh $(VERSION)
 
 # The live development host owns source validation, the build and the transactional installation.
 install:

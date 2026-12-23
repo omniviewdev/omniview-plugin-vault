@@ -2,12 +2,12 @@ module github.com/omniviewdev/omniview-plugin-vault
 
 go 1.27.0
 
-replace google.golang.org/grpc => github.com/omniviewdev/grpc-go v1.85.1-0.20261107225428-6ba964c95af2
+replace google.golang.org/grpc => github.com/omniviewdev/grpc-go v1.85.1-0.20261221020036-f971715c210a
 
 require (
 	github.com/hashicorp/go-cleanhttp v0.5.2
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/omniviewdev/plugin-sdk v0.62.0
+	github.com/omniviewdev/plugin-sdk v0.66.0
 	google.golang.org/grpc v1.85.0
 )
 

@@ -23,5 +23,3 @@ tags:
   - kubernetes
 capabilities:
   - credential
-schema_version: 1
-sdk_protocol_version: 1
